@@ -4,6 +4,22 @@ All notable changes to Bitpify. Versions follow [Semantic Versioning](https://se
 
 ## Unreleased
 
+## 1.3.1 — 2026-12-08
+
+A security release: a signed-in staff member could reach owner-only actions (refunds, marking paid, erasing an order, deleting a customer) and export without the *Export* permission. Upgrading from 1.3.0 is recommended for every shop with staff accounts. No migration: `wrangler d1 migrations apply` has nothing new to run.
+
+### Security: staff permissions
+Found in an internal review. Each issue needed a signed-in staff member; no outside visitor could use it.
+- **An escaped admin URL was checked as one path and run as another.** The permission check read the raw address (`/admin/orders/<id>/%72efund`), while the router ran the decoded one (`/refund`). A staff member with *Orders* could therefore refund, mark paid, erase or delete a customer, and export without *Export*. Every admin check now reads the path the router runs, and a path still escaped after decoding is refused.
+- **Payment issues:** refunding and *Accept and mark paid* are now owner-only, like refunds and *Mark paid* on the order page. Staff still see the issue and can mark it resolved.
+- **Create order → Already paid** is now owner-only, and the option is hidden for staff.
+- Hardening:
+  - the newsletter form's return address must be this exact origin, not just start with it;
+  - links starting `/\` are refused in Markdown, flash messages, redirect targets and store-config links.
+
+### Fixed
+- **Draft release**: publishing a draft pushes its tag, which started the workflow again and failed on the existing release, leaving a red run after every release. On a tag push it now sees the release already exists and stops without an error. A manual run for an existing version still fails, as before. No migration.
+
 ## 1.3.0 — 2026-12-08
 
 Page caching for the storefront and a read-only catalog for AI shopping agents (UCP), both off by default; `npm run upgrade:check` before an upgrade; release drafts from the CHANGELOG; and an accessibility pass that makes muted text readable on every colour scheme and the theme editor usable from the keyboard. No migration: `wrangler d1 migrations apply` has nothing new to run. Two new dev dependencies for the tests (`ajv`, `ajv-formats`): run `npm ci`.
