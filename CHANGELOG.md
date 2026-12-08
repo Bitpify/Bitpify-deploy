@@ -2,6 +2,24 @@
 
 All notable changes to Bitpify. Versions follow [Semantic Versioning](https://semver.org/): from 1.0, a database migration that needs anything beyond `wrangler d1 migrations apply` only comes with a new major version.
 
+## 1.4.1 — 2026-12-08
+
+Security hardening from the internal 1.4.0 audit: three low findings and one bug, no high or medium. One additive migration, and **one manual step: update your Cloudflare rate-limit rule** (below).
+
+### Fixed
+- **Edge rate limit and language prefixes (low).** The README's WAF rule for `POST /account/*` did not match the same pages under a language prefix (`/fr/account/login`), so with a second language on, that per-IP limit no longer applied. The rule now matches any path containing `/account/`. **Update your Cloudflare rule** (README, *After the first deploy*, step 6). The Worker's own sign-in throttles key on IP and email, not on the path, and were never bypassed.
+- **Language switcher on 404 pages (low).** On an address like `//evil.example` or `/%5Cevil.example`, the shop's 404 page offered a language link to that other site. The switcher now links only storefront pages to themselves, and every other address to each language's home page.
+- **Prefixed `POST`s to a language that is off** now get a plain 404 instead of an error.
+
+### Added
+- **Monthly limit for machine translation (low: staff could spend the owner's Google credit without a cap).** Every *Translate with Google* button, staff's included, stops at the owner's monthly character limit (default 500,000, Google's free allowance; 0 = no limit), set under Online store → Preferences → Languages → *Translate missing text*. Translate pages show how much is used this month. Characters are reserved before each request and given back if Google fails.
+
+### Upgrading from 1.4.0
+1. `git pull && npm ci`, then `npm run upgrade:check`.
+2. **Migration `0057`** (`0057_machine_translation_usage.sql`, additive): a `machine_translation_usage` table. Run `wrangler d1 migrations apply` **before** `deploy`.
+3. **Cloudflare rate limit:** if you added the WAF rule from README step 6 (*After the first deploy*), change its `/account/*` match to *path contains `/account/`*, so it also covers `/fr/account/…` and the other languages. The README has the full expression.
+4. **Machine translation:** the new monthly limit starts at 500,000 characters (Google's free allowance). If you translate more than that a month, raise it under Online store → Preferences → Languages → *Translate missing text*.
+
 ## 1.4.0 — 2026-12-08
 
 A multi-language storefront. Sell in English plus French, German, Spanish, Portuguese (Portugal), Italian and Ukrainian, each language under its own addresses (`/fr/shop`). Translate your own products, pages, blog and policies by hand or with Google Cloud Translation, and shoppers get their emails in their own language. Extra languages stay off until you turn one on in Online store → Preferences → Languages. Read [docs/i18n.md](docs/i18n.md).

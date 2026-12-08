@@ -1,6 +1,6 @@
 {
   "name": "bitpify",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Bitcoin-only store back office on Cloudflare Workers: admin, customer accounts, BTCPay invoices, sealed customer data.",
   "scripts": {
     "dev": "wrangler dev",
@@ -53,7 +53,7 @@
   "cloudflare": {
     "bindings": {
       "PII_SEAL_PUBLIC_KEY": {
-        "description": "From the key generator: download [key-generator.html](https://github.com/Bitpify/Bitpify/blob/fa7774a93dbd1ae0baa3130de54f40bf6c8bcc9d/docs/key-generator.html) (\"Download raw file\"), open it in your browser and press Generate. This field takes the **public** key."
+        "description": "From the key generator: download [key-generator.html](https://github.com/Bitpify/Bitpify/blob/8e8be0a18f26e496791d820d063139e631831f1d/docs/key-generator.html) (\"Download raw file\"), open it in your browser and press Generate. This field takes the **public** key."
       },
       "PII_SEAL_PRIVATE_KEY": {
         "description": "From the key generator: the **private** key of the same pair. Keep a backup; without it stored addresses cannot be read."
