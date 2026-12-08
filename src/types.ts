@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 MrCryptHODL, trading as Bitpify.com, and the Bitpify contributors.
 
+import type { Lang } from './i18n/languages.ts';
 import type { Theme } from './theme/schema';
 export interface Env {
   DB: D1Database;
@@ -38,6 +39,8 @@ export interface Env {
   /** Signs Resend's bounce and complaint webhook (lib/email.ts). Starts with whsec_. */
   RESEND_WEBHOOK_SECRET?: string;
   NP_API_KEY?: string;
+  /** Google Cloud Translation API key (lib/machineTranslate.ts), usually saved in Settings rather than set here. */
+  GOOGLE_TRANSLATE_API_KEY?: string;
   /** DHL Shipment Tracking – Unified API key (lib/carriers.ts). */
   DHL_API_KEY?: string;
   /** Ukrposhta StatusTracking bearer (lib/carriers.ts). */
@@ -128,6 +131,8 @@ export interface SiteOrder {
   buyer_note: string | null;
   ack_optional: number;
   invoice_sent_at: string | null;
+  /** The checkout page's language (orders.lang, migration 0056); null on older orders = the shop's default. */
+  lang?: string | null;
   /** VAT the order carries (its rate at order time; NULL on orders from before it existed). */
   vat_rate_bps: number | null;
   vat_cents: number | null;
@@ -259,6 +264,8 @@ export type AppVars = {
   theme: Theme;
   /** True when the page renders inside the admin's theme editor. */
   themeEditor: boolean;
+  /** The storefront language of this request (i18n/index.ts); the default language outside a prefixed page. */
+  lang: Lang;
   /** Store policies that have text (storefront footer and checkout). */
   policies: { path: string; title: string }[];
 };
@@ -318,6 +325,14 @@ export interface Settings {
   html_cache_version: string;
   /** 1 = answer AI shopping agents' UCP catalog requests (routes/ucp.ts, docs/ucp.md). Off by default. */
   ucp_catalog: number;
+  /** Storefront language without a URL prefix (i18n/languages.ts code). */
+  default_language: string;
+  /** Other storefront languages that are on, comma-separated codes, each under /<code>/. Empty = one language. */
+  languages: string;
+  /** 1 = show the language switcher when more than one language is on. */
+  language_switcher: number;
+  /** 1 = the storefront shows a machine translation only once someone has approved or edited it (core/translations.ts). */
+  machine_translation_approval: number;
   /** 1 = save checkouts that get an email but no order (Orders → Abandoned checkouts, lib/checkouts.ts). */
   abandoned_checkouts: number;
   /** Phone number at checkout for orders that ship: 'required' (default), 'optional', or 'off' (not asked, never kept). core/store.ts PHONE_POLICY. */

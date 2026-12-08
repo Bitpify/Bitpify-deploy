@@ -2,7 +2,64 @@
 
 All notable changes to Bitpify. Versions follow [Semantic Versioning](https://semver.org/): from 1.0, a database migration that needs anything beyond `wrangler d1 migrations apply` only comes with a new major version.
 
-## Unreleased
+## 1.4.0 — 2026-12-08
+
+A multi-language storefront. Sell in English plus French, German, Spanish, Portuguese (Portugal), Italian and Ukrainian, each language under its own addresses (`/fr/shop`). Translate your own products, pages, blog and policies by hand or with Google Cloud Translation, and shoppers get their emails in their own language. Extra languages stay off until you turn one on in Online store → Preferences → Languages. Read [docs/i18n.md](docs/i18n.md).
+
+**The six languages other than English are beta:** Claude drafted them, and no native speaker has checked them yet. Have a speaker read your checkout, emails and policies before you rely on one.
+
+### Upgrading from 1.3.x
+1. `git pull && npm ci`, then `npm run upgrade:check`.
+2. **Migration `0056`** (`0056_translations.sql`, additive): a `translations` table and a nullable `orders.lang` column. Run `wrangler d1 migrations apply` **before** `deploy`. Older orders keep `NULL` and read as the default language.
+3. **`nodejs_compat`**: Bitpify now needs `compatibility_flags = ["nodejs_compat"]` in `wrangler.toml`. Bitpify's examples and the Deploy template have it, and `upgrade:check` warns when it is missing. Without it the build stops, and the running version stays up.
+4. **What changes on a shop that stays English-only:**
+   - English emails have small wording tidy-ups (part 5).
+   - An address starting `/en/…` moves to the plain address.
+   - Addresses under another language's prefix (`/fr/…`) keep working as before, including redirects.
+5. An email you reworded in Settings → Email templates keeps your wording in every language. To have it translated, leave it as built.
+
+### Added: languages (part 1 of 1.4.0)
+- **Online store → Preferences → Languages**: choose the default language and the other languages to sell in, and whether a language switcher shows at the bottom of every page. Off until the owner turns a second language on. Read [docs/i18n.md](docs/i18n.md).
+- **Addresses:** the default language keeps every current address; each other language gets its own under a prefix (`/fr/shop`). The admin, the API, media and webhooks never take one. An address under a language that is off is routed as typed, so redirects from a previous shop (`/de/…`) keep working; `/en/…` on an English shop moves to the plain address.
+- **Search engines:** `hreflang` alternates on every storefront page, a sitemap entry per language with `xhtml:link` alternates, canonical links in the page's language, and `<html lang>`.
+- **Translated:** the shop text Bitpify writes on the main shopping path (layout, product, collection, search, cart, cart drawer, checkout, order received, *How paying with Bitcoin works*, built-in theme sections) and the cart and checkout script's messages. Prices and dates use the language's formats.
+- **Translated (part 2):** the customer account (sign-in, sign-up, two-step sign-in, profile, addresses, orders, subscriptions, newsletter), the order status page, review pages and form, the password page, blog meta text, the not-found page, and order badges. Account, password and review pages now show in the page's language instead of English.
+- **French** is the first language, as a draft to be checked by a native speaker.
+- Cached pages are kept per language.
+
+No migration in this part: the new settings have defaults. The release's migration, `0056`, came with part 3.
+
+**Upgrade note** (also step 3 of *Upgrading from 1.3.x* above, which lists every step for the release): Bitpify now needs the `nodejs_compat` compatibility flag (`compatibility_flags = ["nodejs_compat"]` in `wrangler.toml`). Bitpify's examples and the Deploy template have had it since 1.0, but nothing used it before: if your own config lacks it, add it before deploying, or the build stops (the running version stays up). `npm run upgrade:check` warns when it is missing.
+
+### Added: translating your own content (part 3 of 1.4.0)
+- A **Translate** button on every product, collection, page, blog post and policy, and on each blog, while a second language is on. One form per language, with the default language's text under each field. An empty field shows the default language's text.
+- A page in another language shows the translated names, descriptions, titles and text, and search there finds the translated names. Automated collections still match on the default language's names. Order lines, the admin, the API and emails keep the default language.
+- Your own pages, blog posts and policies are listed in every language again (hreflang links and sitemap alternates).
+- Orders record the language of the checkout page, for translated emails later.
+- Translations need the permission of the item's own page and are logged. Deleting an item deletes its translations.
+- Not yet: product options and variant names, cart-drawer line names looked up from another page, and theme section text.
+
+**Migration `0056` (`0056_translations.sql`)**, additive: a `translations` table and a nullable `orders.lang` column. Run `wrangler d1 migrations apply` before deploying.
+
+### Added: machine translation (part 4 of 1.4.0)
+- **Google Cloud Translation**, off until the owner saves an API key in Settings → Notifications & integrations (new *Translation* card). The key is stored like the other integration keys: encrypted, owner only, password confirmation, never shown again, logged.
+- **Translate with Google** on each Translate page fills the empty fields of one item in one language, with the character count and Google's price shown first. A tick box redoes machine translations nobody has approved yet. A translation someone wrote or approved is never replaced.
+- **Translate missing text** (owner only, linked from Preferences → Languages): drafts of everything not yet translated, one language at a time, up to 100,000 characters a press.
+- Machine translations are marked on the Translate page until someone changes them or ticks *approve*. Saving the form leaves the other machine translations as they are. A new setting, **Show machine translations only after someone approves them**, hides unapproved drafts from the shop (off by default).
+- Only the shop's own text is sent to Google: never customer data, orders or emails. Markdown, links, code and line breaks come back as they were sent. The key travels in a header, never in an address or a message.
+- No migration.
+
+### Added: more languages and translated emails (part 5 of 1.4.0)
+- **German, Spanish, Portuguese (Portugal), Italian and Ukrainian**, next to French. All six are **beta**: drafted by Claude, not yet checked by a native speaker, and marked beta in Preferences → Languages.
+- **Emails in the shopper's language.** Order emails use the language of the checkout page the order came from, and orders from before this release use the default language. Account emails use the language of the page the shopper was on. Cart reminders, subscription notices and newsletters use the default language. Numbers and dates follow the email's language.
+- An email you reworded in Settings → Email templates keeps your wording in every language. Staff emails stay in English.
+- Shoppers' security notices (password, email or two-step sign-in changed) are now translated too.
+- Not yet: product options and variant names, cart-drawer line names looked up from another page, and theme section text you wrote. These follow in 1.4.1.
+- No migration: the order language column came with part 3.
+- English email wording was tidied while it moved into the catalogues: typographic apostrophes, and the paid email now says "1 license key is on the way: we’ll email it shortly." (was "1 license key(s) will follow by email.").
+
+### Fixed
+- **Claude review on large pull requests**: the review stopped with `max_tokens` before writing anything usable. The output budget is now 32k tokens (at most about $0.32 of output, plus up to about $0.20 of input, a review). A new file is sent once, as its diff, not again as a whole file, and translation catalogues are sent as diffs only. The model is asked for findings only, in under about 1,500 words. No migration.
 
 ## 1.3.1 — 2026-12-08
 

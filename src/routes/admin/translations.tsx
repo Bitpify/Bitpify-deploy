@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 MrCryptHODL, trading as Bitpify.com, and the Bitpify contributors.
+
+/** @jsxImportSource hono/jsx */
+import { Hono } from 'hono';
+import type { Context } from 'hono';
+import type { AppEnv } from '../../types';
+import { flash } from '../../lib/auth';
+import { getProduct, loadProducts } from '../../core/catalog';
+import { getCollection, loadCollections } from '../../core/collections';
+import { getBlog, getPage, loadBlogs, loadPages, loadPolicies, toArticle } from '../../core/content';
+import { approveStatements, cleanValue as cleanValueOf, entityTranslations, fieldsToTranslate, filledCount, langTranslations, machineStatements, saveStatements, sourceValues, TRANSLATABLE, type Entity, type FieldDef } from '../../core/translations';
+import { LANGUAGES, shopLanguages, type Lang } from '../../i18n/index';
+import { charCount, TranslateError, translatorFor, type Translator } from '../../lib/machineTranslate';
+import { PageHeader } from '../../views/ui';
+import { render, logActivity } from './common';
+
+/**
+ * Translate (core/translations.ts, docs/i18n.md): one page per product, collection, page, blog, blog post and policy,
+ * at `<edit page>/translate`. Each route is mounted under its own area (routes/admin/index.tsx), so it needs the same
+ * permission as the edit page it belongs to (lib/permissions.ts): products for products and collections, content for
+ * the rest. Only the languages that are on can be edited; the default language's text is edited on the edit page.
+ */
+
+type Source = { id: string; title: string; edit: string; nav: string; values: Record<string, string> };
+
+/** The entity as the admin edits it (default language), or null when it does not exist. */
+async function source(c: Context<AppEnv>, entity: Entity, id: string): Promise<Source | null> {
+  const db = c.env.DB;
+  switch (entity) {
+    case 'product': {
+      const p = await getProduct(db, id);
+      return p && { id: p.slug, title: p.name, edit: `/admin/products/${p.slug}`, nav: 'products', values: { name: p.name, description: p.description, preorderNote: p.preorderNote, seoTitle: p.seoTitle, seoDescription: p.seoDescription } };
+    }
+    case 'collection': {
+      const col = await getCollection(db, id);
+      return col && { id: col.handle, title: col.title, edit: `/admin/collections/${col.handle}`, nav: 'collections', values: { title: col.title, description: col.description, seoTitle: col.seoTitle, seoDescription: col.seoDescription } };
+    }
+    case 'page': {
+      const p = await getPage(db, id);
+      return p && { id: p.handle, title: p.title, edit: `/admin/pages/${p.handle}`, nav: 'pages', values: { title: p.title, body: p.body, seoTitle: p.seoTitle, seoDescription: p.seoDescription } };
+    }
+    case 'blog': {
+      const b = await getBlog(db, id);
+      return b && { id: b.handle, title: b.title, edit: '/admin/blog/blogs', nav: 'blog', values: { title: b.title } };
+    }
+    case 'article': {
+      if (!/^[1-9][0-9]{0,15}$/.test(id)) return null;
+      const r = await db.prepare('SELECT * FROM articles WHERE id = ?1').bind(Number(id)).first();
+      const a = r ? toArticle(r) : null;
+      return a && { id: String(a.id), title: a.title, edit: `/admin/blog/posts/${a.id}`, nav: 'blog', values: { title: a.title, excerpt: a.excerpt, body: a.body, seoTitle: a.seoTitle, seoDescription: a.seoDescription } };
+    }
+    case 'policy': {
+      const p = (await loadPolicies(db)).find((x) => x.kind === id);
+      return p ? { id: p.kind, title: p.title, edit: '/admin/settings/policies', nav: 'settings', values: { body: p.body } } : null;
+    }
+  }
+}
+
+/** Where an entity's Translate page lives. */
+export function translatePath(entity: Entity, id: string): string {
+  switch (entity) {
+    case 'product': return `/admin/products/${id}/translate`;
+    case 'collection': return `/admin/collections/${id}/translate`;
+    case 'page': return `/admin/pages/${id}/translate`;
+    case 'blog': return `/admin/blog/blogs/${id}/translate`;
+    case 'article': return `/admin/blog/posts/${id}/translate`;
+    case 'policy': return `/admin/settings/policies/${id}/translate`;
+  }
+}
+
+/** The Translate button for an edit page's header: only while the shop has another language on. */
+export function TranslateButton({ c, entity, id }: { c: Context<AppEnv>; entity: Entity; id: string }) {
+  if (!shopLanguages(c.var.settings).others.length) return null;
+  return <a class="btn" href={translatePath(entity, id)}>Translate</a>;
+}
+
+/** The language picked in `?lang=` (or the form), when it is on; otherwise the first language that is on. */
+function pickLang(c: Context<AppEnv>, asked: unknown): Lang | null {
+  const { others } = shopLanguages(c.var.settings);
+  return others.find((l) => l === asked) ?? others[0] ?? null;
+}
+
+/** Routes for one entity, mounted under its area at `/:id/translate` (policies: `/:id/translate` under /settings/policies). */
+export function translateRoutes(entity: Entity) {
+  const r = new Hono<AppEnv>();
+
+  r.get('/:id/translate', async (c) => {
+    const src = await source(c, entity, c.req.param('id'));
+    if (!src) return c.notFound();
+    const { def, others } = shopLanguages(c.var.settings);
+    const lang = pickLang(c, c.req.query('lang'));
+    const stored = await entityTranslations(c.env.DB, entity, src.id);
+    const action = translatePath(entity, src.id);
+    return render(c, `Translate ${src.title}`, src.nav, (
+      <div class="page">
+        <PageHeader title={`Translate: ${src.title}`} back={src.edit} sub={`The text in ${LANGUAGES[def].name} is edited on the item's own page.`} />
+        {!lang ? (
+          <div class="card"><p>The shop sells in one language. Turn another language on in <a href="/admin/theme/preferences#languages">Online store → Preferences → Languages</a> to translate.</p></div>
+        ) : (
+          <>
+            <nav class="tabs" aria-label="Languages" style="margin-bottom:12px">
+              {others.map((l) => {
+                const n = filledCount(stored[l]);
+                return <a href={`${action}?lang=${l}`} aria-current={l === lang ? 'page' : undefined} class={l === lang ? 'btn btn-primary' : 'btn'} style="margin-right:6px">{LANGUAGES[l].name}{n ? ` (${n}/${TRANSLATABLE[entity].length})` : ''}</a>;
+              })}
+            </nav>
+            <MachineForm c={c} action={action} lang={lang} todo={fieldsToTranslate(entity, src.values, stored[lang])} machine={TRANSLATABLE[entity].filter((f) => stored[lang]?.[f.field]?.source === 'machine').length} values={src.values} />
+            <form method="post" action={action}>
+              <input type="hidden" name="lang" value={lang} />
+              <div class="card">
+                <p class="hint">Leave a field empty to show the {LANGUAGES[def].name} text in {LANGUAGES[lang].name}.{TRANSLATABLE[entity].some((f) => f.markdown) ? ' Text fields use Markdown, like the original.' : ''} A machine translation stays marked as one until you change it or tick “approve”.{c.var.settings.machine_translation_approval ? ' The shop shows machine translations only once approved.' : ''}</p>
+                {TRANSLATABLE[entity].map((f) => {
+                  const original = src.values[f.field] ?? '';
+                  const cur = stored[lang]?.[f.field];
+                  const id = `tr-${f.field}`;
+                  return (
+                    <div class="field">
+                      {cur ? <input type="hidden" name={`had_${f.field}`} value="1" /> : null}
+                      <label for={id}>{f.label}{cur?.source === 'machine' ? <span class="badge" style="margin-left:6px">Machine translation</span> : null}</label>
+                      {cur?.source === 'machine' ? <label class="check"><input type="checkbox" name={`approve_${f.field}`} value="1" /> Checked: approve this translation</label> : null}
+                      {f.multiline
+                        ? <textarea id={id} name={f.field} rows={f.markdown ? 10 : 3} maxlength={f.max} lang={lang} class={f.markdown ? 'mono-ish' : undefined}>{cur?.value ?? ''}</textarea>
+                        : <input id={id} type="text" name={f.field} value={cur?.value ?? ''} maxlength={f.max} lang={lang} />}
+                      {original.trim()
+                        ? <details><summary class="muted" style="cursor:pointer">{LANGUAGES[def].name}</summary><pre class="md-template" lang={def}>{original}</pre></details>
+                        : <span class="hint">Empty in {LANGUAGES[def].name}.</span>}
+                    </div>
+                  );
+                })}
+              </div>
+              <div class="save-bar"><button class="btn btn-primary" type="submit">Save {LANGUAGES[lang].name}</button></div>
+            </form>
+          </>
+        )}
+      </div>
+    ));
+  });
+
+  r.post('/:id/translate', async (c) => {
+    const src = await source(c, entity, c.req.param('id'));
+    if (!src) return c.notFound();
+    const b = await c.req.parseBody();
+    const lang = shopLanguages(c.var.settings).others.find((l) => l === b.lang);
+    const action = translatePath(entity, src.id);
+    if (!lang) { flash(c, 'err', 'That language is not on.'); return c.redirect(action, 303); }
+    // Only plain text fields: a file or a repeated field is skipped, never read as an empty value (which would delete).
+    // An empty field deletes only a translation this form showed (had_<field>): one added by someone else since the
+    // form was opened is kept, not erased by an empty box.
+    // A machine translation sent back unchanged stays a machine translation, unless "approve" is ticked: saving the
+    // form for one field must not approve the others.
+    const stored = (await entityTranslations(c.env.DB, entity, src.id))[lang] ?? {};
+    const values: Record<string, string> = {};
+    const approve: string[] = [];
+    for (const f of TRANSLATABLE[entity]) {
+      const v = b[f.field];
+      if (typeof v !== 'string' || (!v.trim() && b[`had_${f.field}`] !== '1')) continue;
+      const cur = stored[f.field];
+      if (cur?.source === 'machine' && cleanValueOf(f, v) === cur.value) {
+        if (b[`approve_${f.field}`] === '1') approve.push(f.field);
+        continue;
+      }
+      values[f.field] = v;
+    }
+    const stmts = [...saveStatements(c.env.DB, entity, src.id, lang, values), ...approveStatements(c.env.DB, entity, src.id, lang, approve)];
+    if (!stmts.length) { flash(c, 'err', 'Nothing to save.'); return c.redirect(`${action}?lang=${lang}`, 303); }
+    await c.env.DB.batch(stmts);
+    if (Object.keys(values).length) await logActivity(c, `${entity} translated: ${src.id} (${lang})`);
+    if (approve.length) await logActivity(c, `${entity} machine translation approved: ${src.id} (${lang}: ${approve.join(', ')})`);
+    flash(c, 'ok', `${LANGUAGES[lang].name} saved.`);
+    return c.redirect(`${action}?lang=${lang}`, 303);
+  });
+
+  // Translate with Google: fills the empty fields (and, if asked, redoes machine translations). Never replaces a
+  // translation someone wrote or approved.
+  r.post('/:id/translate/machine', async (c) => {
+    const src = await source(c, entity, c.req.param('id'));
+    if (!src) return c.notFound();
+    const b = await c.req.parseBody();
+    const action = translatePath(entity, src.id);
+    const lang = shopLanguages(c.var.settings).others.find((l) => l === b.lang);
+    if (!lang) { flash(c, 'err', 'That language is not on.'); return c.redirect(action, 303); }
+    const back = `${action}?lang=${lang}`;
+    const tr = translatorFor(c.env);
+    if (!tr) { flash(c, 'err', 'Machine translation is off: the owner adds a Google Cloud Translation API key in Settings → Notifications & integrations.'); return c.redirect(back, 303); }
+    const stored = (await entityTranslations(c.env.DB, entity, src.id))[lang];
+    const todo = fieldsToTranslate(entity, src.values, stored, b.redo === '1');
+    if (!todo.length) { flash(c, 'err', 'Nothing to translate: every field with text already has a translation.'); return c.redirect(back, 303); }
+    const { def } = shopLanguages(c.var.settings);
+    const sent = todo.map((f) => src.values[f.field]);
+    let out: string[];
+    try { out = await tr.translate(sent, def, lang); }
+    catch (e) { flash(c, 'err', e instanceof TranslateError ? e.message : 'Machine translation failed. Nothing was saved.'); return c.redirect(back, 303); }
+    const values = Object.fromEntries(todo.map((f, i) => [f.field, out[i]]));
+    await c.env.DB.batch(machineStatements(c.env.DB, entity, src.id, lang, values));
+    await logActivity(c, `${entity} machine-translated: ${src.id} (${lang}, ${charCount(sent)} characters)`);
+    flash(c, 'ok', `${tr.name} translated ${todo.length} ${todo.length === 1 ? 'field' : 'fields'} into ${LANGUAGES[lang].name}. Check ${todo.length === 1 ? 'it' : 'them'} below.`);
+    return c.redirect(back, 303);
+  });
+
+  return r;
+}
+
+/** "about $0.12", or "free within Google's monthly allowance" for small amounts. */
+function cost(tr: Translator, chars: number): string {
+  const usd = (chars / 1_000_000) * tr.usdPerMillion;
+  return `${chars.toLocaleString('en-US')} characters, about $${usd < 0.01 ? '0.01' : usd.toFixed(2)} after the first ${(tr.freePerMonth / 1000).toLocaleString('en-US')}k free each month`;
+}
+
+/** The "Translate with Google" card on a Translate page; nothing while no key is saved. */
+function MachineForm({ c, action, lang, todo, machine, values }: { c: Context<AppEnv>; action: string; lang: Lang; todo: FieldDef[]; machine: number; values: Record<string, string> }) {
+  const tr = translatorFor(c.env);
+  if (!tr) return null;
+  const chars = charCount(todo.map((f) => values[f.field] ?? ''));
+  return (
+    <form method="post" action={`${action}/machine`} class="card" style="margin-bottom:12px">
+      <input type="hidden" name="lang" value={lang} />
+      <div class="spread">
+        <div>
+          <div class="fw-6">Translate with {tr.name}</div>
+          <div class="hint">{todo.length
+            ? `Fills ${todo.length} empty ${todo.length === 1 ? 'field' : 'fields'} in ${LANGUAGES[lang].name}: ${cost(tr, chars)}. Fields someone translated are never replaced.`
+            : `Every field with text has a ${LANGUAGES[lang].name} translation.`}</div>
+          {machine ? <label class="check"><input type="checkbox" name="redo" value="1" /> Also redo the {machine} machine {machine === 1 ? 'translation' : 'translations'} not yet approved</label> : null}
+        </div>
+        <button class="btn" type="submit" disabled={!todo.length && !machine}>Translate with {tr.name}</button>
+      </div>
+    </form>
+  );
+}
+
+// ── Translate missing text, for the whole shop ─────────────────────────
+
+/** Characters sent per press: a large shop is done in a few presses, each well inside a Worker request's limits. */
+export const BULK_MAX_CHARS = 100_000;
+
+type Item = { entity: Entity; id: string; title: string; values: Record<string, string> };
+
+/** Every item of every entity as the admin edits it, drafts and hidden items included. */
+async function allSources(c: Context<AppEnv>): Promise<Item[]> {
+  const db = c.env.DB;
+  const [products, collections, pages, blogs, articles, policies] = await Promise.all([
+    loadProducts(db), loadCollections(db), loadPages(db), loadBlogs(db),
+    db.prepare('SELECT * FROM articles ORDER BY id').all().then((r) => (r.results ?? []).map(toArticle)),
+    loadPolicies(db),
+  ]);
+  return [
+    ...products.map((x) => ({ entity: 'product' as const, id: x.slug, title: x.name, values: sourceValues('product', x) })),
+    ...collections.map((x) => ({ entity: 'collection' as const, id: x.handle, title: x.title, values: sourceValues('collection', x) })),
+    ...pages.map((x) => ({ entity: 'page' as const, id: x.handle, title: x.title, values: sourceValues('page', x) })),
+    ...blogs.map((x) => ({ entity: 'blog' as const, id: x.handle, title: x.title, values: sourceValues('blog', x) })),
+    ...articles.map((x) => ({ entity: 'article' as const, id: String(x.id), title: x.title, values: sourceValues('article', x) })),
+    ...policies.map((x) => ({ entity: 'policy' as const, id: x.kind, title: x.title, values: sourceValues('policy', x) })),
+  ];
+}
+
+/** What is still untranslated in `lang`: item and fields, in catalogue order. */
+async function missing(c: Context<AppEnv>, lang: Lang): Promise<{ item: Item; fields: FieldDef[] }[]> {
+  const [items, stored] = await Promise.all([allSources(c), langTranslations(c.env.DB, lang)]);
+  return items.map((item) => ({ item, fields: fieldsToTranslate(item.entity, item.values, stored.get(`${item.entity}:${item.id}`)) })).filter((x) => x.fields.length);
+}
+
+/** Owner only: it sends the whole shop's text and spends the owner's Google credit. Mounted at /admin/theme/translate. */
+export function bulkTranslateRoutes() {
+  const r = new Hono<AppEnv>();
+  r.use('*', async (c, next) => (c.var.admin?.role === 'owner' ? next() : c.text('Forbidden', 403)));
+
+  r.get('/', async (c) => {
+    const { def, others } = shopLanguages(c.var.settings);
+    const tr = translatorFor(c.env);
+    const rows = tr ? await Promise.all(others.map(async (l) => ({ l, todo: await missing(c, l) }))) : [];
+    return render(c, 'Translate missing text', 'theme', (
+      <div class="page">
+        <PageHeader title="Translate missing text" back="/admin/theme/preferences#languages" sub={`Machine drafts of everything not yet translated from ${LANGUAGES[def].name}: products, collections, pages, blogs, posts and policies. Each draft is marked as a machine translation on its Translate page until someone checks it.`} />
+        {!tr ? <div class="card"><p>Add a Google Cloud Translation API key in <a href="/admin/settings/notifications#int-keys">Settings → Notifications & integrations</a> first.</p></div>
+          : !others.length ? <div class="card"><p>The shop sells in one language. Turn another one on in <a href="/admin/theme/preferences#languages">Preferences → Languages</a>.</p></div>
+          : rows.map(({ l, todo }) => {
+            const fields = todo.reduce((n, x) => n + x.fields.length, 0);
+            const chars = charCount(todo.flatMap((x) => x.fields.map((f) => x.item.values[f.field])));
+            return (
+              <form method="post" action="/admin/theme/translate" class="card" style="margin-bottom:12px">
+                <input type="hidden" name="lang" value={l} />
+                <div class="spread">
+                  <div>
+                    <div class="fw-6">{LANGUAGES[l].name}</div>
+                    <div class="hint">{fields
+                      ? `${fields} ${fields === 1 ? 'field' : 'fields'} in ${todo.length} ${todo.length === 1 ? 'item' : 'items'}: ${cost(tr, chars)}.${chars > BULK_MAX_CHARS ? ` Each press sends up to ${(BULK_MAX_CHARS / 1000).toLocaleString('en-US')}k characters.` : ''}`
+                      : 'Everything is translated.'}</div>
+                  </div>
+                  <button class="btn btn-primary" type="submit" disabled={!fields}>Translate with {tr.name}</button>
+                </div>
+              </form>
+            );
+          })}
+      </div>
+    ));
+  });
+
+  r.post('/', async (c) => {
+    const back = '/admin/theme/translate';
+    const b = await c.req.parseBody();
+    const { def, others } = shopLanguages(c.var.settings);
+    const lang = others.find((l) => l === b.lang);
+    if (!lang) { flash(c, 'err', 'That language is not on.'); return c.redirect(back, 303); }
+    const tr = translatorFor(c.env);
+    if (!tr) { flash(c, 'err', 'Add a Google Cloud Translation API key first.'); return c.redirect(back, 303); }
+    const todo = await missing(c, lang);
+    // Whole items, in order, up to the cap (the first item always goes, however long).
+    const batch: typeof todo = [];
+    let chars = 0;
+    for (const x of todo) {
+      const n = charCount(x.fields.map((f) => x.item.values[f.field]));
+      if (batch.length && chars + n > BULK_MAX_CHARS) break;
+      batch.push(x); chars += n;
+    }
+    if (!batch.length) { flash(c, 'ok', `Everything is translated into ${LANGUAGES[lang].name}.`); return c.redirect(back, 303); }
+    const sent = batch.flatMap((x) => x.fields.map((f) => x.item.values[f.field]));
+    let out: string[];
+    try { out = await tr.translate(sent, def, lang); }
+    catch (e) { flash(c, 'err', e instanceof TranslateError ? e.message : 'Machine translation failed. Nothing was saved.'); return c.redirect(back, 303); }
+    let k = 0;
+    const stmts = batch.flatMap((x) => machineStatements(c.env.DB, x.item.entity, x.item.id, lang, Object.fromEntries(x.fields.map((f) => [f.field, out[k++]]))));
+    // D1 batches are kept small enough for one call each.
+    for (let i = 0; i < stmts.length; i += 50) await c.env.DB.batch(stmts.slice(i, i + 50));
+    const left = todo.length - batch.length;
+    await logActivity(c, `Machine translation (${lang}): ${batch.length} items, ${chars} characters`);
+    flash(c, 'ok', `${tr.name} translated ${batch.length} ${batch.length === 1 ? 'item' : 'items'} into ${LANGUAGES[lang].name}.${left ? ` ${left} left: press again.` : ''}`);
+    return c.redirect(back, 303);
+  });
+
+  return r;
+}
