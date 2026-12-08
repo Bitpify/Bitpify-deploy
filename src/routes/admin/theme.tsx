@@ -23,6 +23,7 @@ import { EDITOR_CSS } from '../../theme/editorCss';
 import { render, who, logActivity } from './common';
 import { Annotated, Banner } from '../../views/ui';
 import { saveSettings } from '../../lib/settings';
+import { HTML_CACHE_TTL, htmlCacheTtl } from '../../lib/htmlCache';
 import { checkStorefrontPassword, grantStorefrontPass, MESSAGE_MAX, PASSWORD_MAX, saveStorefrontPassword, storefrontPassword } from '../../lib/storefrontLock';
 
 /**
@@ -209,8 +210,60 @@ r.get('/preferences', async (c) => {
           </div>
         </Annotated>
       </form>
+      <form method="post" action="/admin/theme/preferences/caching">
+        <Annotated id="page-caching" title="Page caching" about="Serve public pages faster by keeping a copy for a short time. Only pages any visitor sees the same way are kept: home, shop, collections, products, pages, blog posts and policies, for visitors who are not signed in. Carts, checkout, accounts, orders, search and the admin are never kept. Every change you save in the admin, and every order, shows at once.">
+          <div class="card">
+            <label class="check"><input type="checkbox" name="html_cache" value="1" checked={!!s.html_cache} /> Keep a short-lived copy of public pages</label>
+            <div class="field mt-16">
+              <label for="hc-ttl">Keep each copy for (seconds)</label>
+              <input id="hc-ttl" type="number" name="html_cache_ttl" value={String(htmlCacheTtl(s.html_cache_ttl))} min={HTML_CACHE_TTL.min} max={HTML_CACHE_TTL.max} step={1} required />
+              <span class="hint">{HTML_CACHE_TTL.min} to {HTML_CACHE_TTL.max}; {HTML_CACHE_TTL.default} is a good start. Pages with BTC prices are kept only while the BTC rate is fresh. While the store is password protected nothing is kept.</span>
+            </div>
+            <button class="btn btn-primary" type="submit">Save</button>
+          </div>
+        </Annotated>
+      </form>
+      <form method="post" action="/admin/theme/preferences/agents">
+        <Annotated id="ai-agents" title="AI shopping agents" about="Let AI shopping assistants search and read your catalog through the Universal Commerce Protocol (UCP), so they can recommend your products with the right price and stock. They can only read what any visitor sees: active products, prices in your store currency and whether each one is in stock. They cannot place orders. Buyers still check out on your shop.">
+          <div class="card">
+            <label class="check"><input type="checkbox" name="ucp_catalog" value="1" checked={!!s.ucp_catalog} /> Answer catalog requests from AI shopping agents</label>
+            <span class="hint">Agents find it at <code>/.well-known/ucp</code>. Products priced in BTC are shown in your store currency at the current rate, and left out while there is no rate. While the store is password protected, agents get nothing.</span>
+            <div class="mt-16"><button class="btn btn-primary" type="submit">Save</button></div>
+          </div>
+        </Annotated>
+      </form>
     </div>
   ));
+});
+
+r.post('/preferences/agents', async (c) => {
+  const body = await c.req.parseBody();
+  const on = body.ucp_catalog === '1' ? 1 : 0;
+  const before = c.var.settings;
+  await saveSettings(c.env.DB, { ucp_catalog: on });
+  if (!!before.ucp_catalog !== !!on) await logActivity(c, `Online store: AI shopping agents ${on ? 'turned on' : 'turned off'}`);
+  flash(c, 'ok', on ? 'Saved. AI shopping agents can read your catalog.' : 'Saved. AI shopping agents are turned off.');
+  return c.redirect('/admin/theme/preferences#ai-agents', 303);
+});
+
+r.post('/preferences/caching', async (c) => {
+  const body = await c.req.parseBody();
+  const on = body.html_cache === '1' ? 1 : 0;
+  const raw = typeof body.html_cache_ttl === 'string' ? body.html_cache_ttl.trim() : '';
+  const ttl = Number(raw);
+  if (!/^\d{1,4}$/.test(raw) || ttl < HTML_CACHE_TTL.min || ttl > HTML_CACHE_TTL.max) {
+    flash(c, 'err', `Enter a number of seconds from ${HTML_CACHE_TTL.min} to ${HTML_CACHE_TTL.max}.`, { field: 'html_cache_ttl' });
+    return c.redirect('/admin/theme/preferences#page-caching', 303);
+  }
+  const before = c.var.settings;
+  await saveSettings(c.env.DB, { html_cache: on, html_cache_ttl: ttl });
+  const what = [
+    !!before.html_cache !== !!on ? (on ? 'page caching turned on' : 'page caching turned off') : null,
+    htmlCacheTtl(before.html_cache_ttl) !== ttl ? `page cache time set to ${ttl} s` : null,
+  ].filter(Boolean).join(', ');
+  if (what) await logActivity(c, `Online store: ${what}`);
+  flash(c, 'ok', on ? `Saved. Public pages are kept for up to ${ttl} seconds.` : 'Saved. Page caching is off.');
+  return c.redirect('/admin/theme/preferences#page-caching', 303);
 });
 
 r.post('/preferences', async (c) => {

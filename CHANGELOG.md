@@ -4,6 +4,39 @@ All notable changes to Bitpify. Versions follow [Semantic Versioning](https://se
 
 ## Unreleased
 
+## 1.3.0 — 2026-12-08
+
+Page caching for the storefront and a read-only catalog for AI shopping agents (UCP), both off by default; `npm run upgrade:check` before an upgrade; release drafts from the CHANGELOG; and an accessibility pass that makes muted text readable on every colour scheme and the theme editor usable from the keyboard. No migration: `wrangler d1 migrations apply` has nothing new to run. Two new dev dependencies for the tests (`ajv`, `ajv-formats`): run `npm ci`.
+
+### Added: page caching for the storefront (off by default)
+- **Online store → Preferences → Page caching** keeps a short-lived copy of public pages in the Workers Cache API, so a repeat visit skips the theme, catalog and page reads. Off until the owner turns it on; each copy is kept 60 seconds by default (10 to 600). Read [docs/html-caching.md](docs/html-caching.md) before turning it on.
+- **Only anonymous public pages**: home, shop, collections, products, content pages, policies, *How paying with Bitcoin works*, blog index and posts, for a `GET` that returns `200` HTML with no cookie set and only the query parameters those pages read.
+- **Never cached**: the admin, customer accounts, cart, checkout, order pages and signed order links, downloads, review links, search, the password page and every page while the store is password protected, `/api`, webhooks, `/health`, a suspended store, the theme editor preview, any request carrying one of Bitpify's cookies (sessions, store password, flash message, sign-in steps) or an `Authorization` header, any method but `GET`, and any response that is not `200`, sets a cookie or is for a signed-in customer. A test fails if the code sets a cookie the check does not cover.
+- **Changes show at once**: the cache key holds a version that every admin change, every order placed, cancelled or expired, every restocked return, a shopper rewriting a review and an account deletion replace. Clock-only changes (a scheduled post, a dated discount) show within one cache time. Turning caching off, password protection and suspension take effect on the next request. A deploy that changes the stylesheets or `CORE_VERSION` uses new keys.
+- **BTC prices**: a cached page is kept no longer than the BTC rate it shows stays fresh, and is not stored while the rate is being refreshed, so it never shows an older rate than an uncached page would.
+- Browsers are still told to keep nothing (`no-store`). Pages that used the cache carry `x-bitpify-cache: hit` or `miss`. The Cache API works on a custom domain or route, not on `workers.dev`.
+- No migration: the three settings are rows in `cms_settings`. Nothing changes for a store that leaves it off, apart from one small settings write when stock or admin data changes.
+
+### Added: catalog for AI shopping agents (UCP, off by default)
+- **AI shopping agents** can search and read your catalog through the [Universal Commerce Protocol](https://ucp.dev) (version 2026-08-25): the profile at `/.well-known/ucp`, and catalog search, lookup by product or variant id, and full product detail with option selection. Turn it on in Online store → Preferences → *AI shopping agents*. See [docs/ucp.md](docs/ucp.md).
+- Read-only: no cart, checkout or payment through UCP; agents send buyers to the product page. Agents see what any visitor sees: active products, prices in the store currency (BTC-priced products at the current rate, left out while there is no rate) and whether each item is in stock. Pay-what-you-want products are left out. Nothing while the store is password protected.
+- Requests need the `UCP-Agent` and `Request-Id` headers and are limited per IP. No migration.
+
+### Added: upgrade check
+- **`npm run upgrade:check`** shows, before you upgrade, the version running at your shop (from `/health`, when `CORE_VERSION` is set), which migrations `wrangler d1 migrations apply` will run, and the release notes you are crossing. It only reads. It stops (exit 1) when the database is ahead of your checkout or a migration needs a manual step, marked by a `-- upgrade:` line in its header. A test keeps every 1.x migration free of such steps. See README → Upgrading.
+
+### Added: release drafts from the CHANGELOG
+- **Draft release** workflow (Actions, or a pushed `v<version>` tag): drafts the GitHub release from that version's CHANGELOG section with the sign-off every release carries. It checks that `package.json` says the same version and refuses to replace an existing release. Publishing stays a person's click, which also starts the deploy-template sync. See CONTRIBUTING → Releasing. No migration.
+
+### Fixed: accessibility pass (contrast, focus, keyboard)
+- **Muted text is readable on every colour scheme.** The storefront's secondary and muted text (prices' "from", hints, footer, policy links, notes) was mixed at a fixed strength and fell to about 3.4:1 on the built-in schemes and 2.8:1 on *Bitcoin orange*, under the WCAG AA minimum of 4.5:1. The shades are now computed per scheme and raised until they reach 4.5:1 on the background and on all three panel shades, also for colours you pick yourself. Your colours themselves don't change. No migration.
+- **Light scheme: a darker orange (`#b45309`)** for buttons and links in new themes, so white button text and orange links reach 4.5:1 (they were 3.2:1 and 3.0:1). A theme you already have keeps its colours: to adopt it, set the *Light* scheme's accent to `#b45309` in Online store → Customize → Theme settings → Colors → Color schemes.
+- **Theme editor**: dialogs move focus inside, keep Tab inside, close on Escape and return focus; menus open on their first item, move with the arrow keys and close on Escape. Its muted text is lighter (4.6:1 or more), and links and buttons show a focus ring.
+- Tests: `test/contrast.test.ts` holds every built-in scheme and the admin and editor palettes to 4.5:1 (axe in the end-to-end run has no layout, so it could not), and `test/a11y-static.test.ts` checks focus rings, tab order and modal dialogs. A screen-reader run (NVDA, VoiceOver) still needs a person.
+
+### Fixed
+- **Tests**: the sealed-secret test changes a byte of the authentication tag for certain. It wrote `AA` over the end, which left the value unchanged when the last tag byte was already 0, so about 1 CI run in 256 failed for no reason.
+
 ## 1.2.0 — 2026-12-08
 
 A privacy shipping kit (pickup with a hidden address, parcel lockers, phone per zone), pay what you want and tips at checkout (both off by default), theme editor gaps, and a fix for the cut-off end-to-end report in CI. Two additive migrations, `0054` (`0054_privacy_shipping.sql`) and `0055` (`0055_pay_what_you_want.sql`): run `wrangler d1 migrations apply` before deploying. The orders CSV gains two last columns, `shipping_kind` then `tip_cents`: update any import that reads it by position.
