@@ -35,6 +35,15 @@ function safeUrl(u) {
   var langAttr = document.documentElement.getAttribute('data-lang-prefix');
   LANG_CODES.forEach(function (code) { if (langAttr === '/' + code) LANG_PREFIX = '/' + code; });
   var NUM_LOCALE = document.documentElement.getAttribute('data-number-locale') || 'en-US';
+  // Ship dates of backorders (YYYY-MM-DD), written out in the page language.
+  function shipDate(iso) {
+    var lang = document.documentElement.lang || 'en';
+    try { return new Date(iso + 'T00:00:00Z').toLocaleDateString(lang === 'en' ? 'en-GB' : lang, { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }); } catch (e) { return iso; }
+  }
+  /** Sold out and not on backorder. */
+  function gone(p) { return p.stock === 0 && !p.backorder; }
+  /** "2 on backorder, ships by …" for the units of a cart line that stock does not cover. */
+  function backorderLabel(l) { return l.backorderQty ? tr('{n} on backorder, ships by {date}', { n: l.backorderQty, date: shipDate(l.backorder) }) : ''; }
   function here(path) { return LANG_PREFIX + path; }
   function removedText(names) {
     return names.length === 1 ? tr('{items} is sold out and was left out of the cart.', { items: names[0] }) : tr('{items} are sold out and were left out of the cart.', { items: names.join(', ') });
@@ -67,6 +76,25 @@ function safeUrl(u) {
   document.addEventListener('submit', function (e) {
     var f = e.target;
     if (f && f.dataset && f.dataset.confirm && !confirm(f.dataset.confirm)) e.preventDefault();
+  });
+
+  // Header sub-menus and filter drop-downs are <details>: also close them on a click elsewhere and on Escape.
+  function closeDrops(keep) {
+    document.querySelectorAll('.t-drop[open], .facet[open]').forEach(function (d) { if (d !== keep) d.open = false; });
+  }
+  document.addEventListener('click', function (e) { closeDrops(e.target.closest && e.target.closest('.t-drop, .facet')); });
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape') return;
+    var open = document.querySelector('.t-drop[open], .facet[open]');
+    if (!open) return;
+    var inside = open.contains(document.activeElement);
+    closeDrops(null);
+    if (inside) open.querySelector('summary').focus();
+  });
+  // Tabbing out of an open sub-menu closes it too.
+  document.addEventListener('focusout', function (e) {
+    var d = e.target.closest && e.target.closest('.t-drop, .facet');
+    if (d && e.relatedTarget && !d.contains(e.relatedTarget)) d.open = false;
   });
 
   // "Buy again" on an account order: put its lines in the cart (slug~qty,…) and open it.
@@ -175,7 +203,7 @@ function safeUrl(u) {
   }
   function capFor(slug) {
     var p = DATA.products[slug];
-    var stock = p ? p.stock : null;
+    var stock = p && !p.backorder ? p.stock : null;
     return Math.min(DATA.maxPerPiece, stock === null || stock === undefined ? DATA.maxPerPiece : stock);
   }
   /** Lines for products this page knows, capped to stock and the per-order limit. */
@@ -186,7 +214,7 @@ function safeUrl(u) {
       seen[l.slug] = true;
       var p = DATA.products[l.slug];
       if (!p) return;
-      if (p.stock === 0) { removed.push(p.variant ? p.name + ' (' + p.variant + ')' : p.name); return; }
+      if (gone(p)) { removed.push(p.variant ? p.name + ' (' + p.variant + ')' : p.name); return; }
       var qty = Math.min(capFor(l.slug), Math.max(0, Math.floor(l.quantity)));
       // A subscription line keeps its plan; the server checks it and prices the saving.
       var plan = Number.isInteger(l.plan) && l.plan > 0 ? l.plan : null;
@@ -198,7 +226,8 @@ function safeUrl(u) {
         else { priceCents = amount; priceSats = null; }
         plan = null;
       }
-      if (qty > 0) lines.push({ slug: l.slug, name: p.name, variant: p.variant || '', preorder: p.preorder || '', image: p.image, priceCents: priceCents, priceSats: priceSats, quantity: qty, lineCents: priceCents * qty, lineSats: priceSats != null ? priceSats * qty : null, plan: plan, planLabel: plan ? String(l.planLabel || 'Subscription').slice(0, 80) : '', amount: amount, amountLabel: amount !== null ? 'Your price: ' + amountText(amount, p.pwyw.unit) + ' each' : '' });
+      var short = p.backorder && p.stock !== null && p.stock !== undefined ? Math.max(0, qty - p.stock) : 0;
+      if (qty > 0) lines.push({ backorder: short ? p.backorder : '', backorderQty: short, slug: l.slug, name: p.name, variant: p.variant || '', preorder: p.preorder || '', image: p.image, priceCents: priceCents, priceSats: priceSats, quantity: qty, lineCents: priceCents * qty, lineSats: priceSats != null ? priceSats * qty : null, plan: plan, planLabel: plan ? String(l.planLabel || 'Subscription').slice(0, 80) : '', amount: amount, amountLabel: amount !== null ? 'Your price: ' + amountText(amount, p.pwyw.unit) + ' each' : '' });
     });
     var total = lines.reduce(function (s, l) { return s + l.lineCents; }, 0);
     return { lines: lines, removed: removed, totalCents: total, totalSats: lines.length ? totalSats(lines) : null };
@@ -226,7 +255,7 @@ function safeUrl(u) {
   }
   function addToCart(slug, qty, plan, amount) {
     var p = DATA.products[slug];
-    if (!p || p.stock === 0) return { ok: false, message: tr('This piece is not available.') };
+    if (!p || gone(p)) return { ok: false, message: tr('This piece is not available.') };
     var existing = readLines().find(function (l) { return l.slug === slug; }) || {};
     var current = existing.quantity || 0;
     // Pay what you want: a cart line has one price for all its items, so a new price applies to the ones already in it.
@@ -250,7 +279,19 @@ function safeUrl(u) {
   // Sort and filter forms on product lists apply as soon as they change.
   document.addEventListener('change', function (e) {
     var f = e.target.closest && e.target.closest('form[data-autosubmit]');
-    if (f) f.submit();
+    // Inside a filter drop-down several boxes are ticked before "Apply".
+    if (f && !e.target.closest('.facet')) { dropEmpty(f); f.submit(); }
+  });
+  // Empty price boxes stay out of the address (they would also keep the page out of the cache).
+  function dropEmpty(f) {
+    f.querySelectorAll('input[type=number]').forEach(function (i) { if (!i.value) i.disabled = true; });
+  }
+  document.addEventListener('submit', function (e) {
+    if (e.target.matches && e.target.matches('form[data-autosubmit]')) dropEmpty(e.target);
+  });
+  // Coming back with the Back button must not leave them disabled.
+  window.addEventListener('pageshow', function () {
+    document.querySelectorAll('form[data-autosubmit] input[type=number]').forEach(function (i) { i.disabled = false; });
   });
 
   // ── Theme: announcement rotation, reveal on scroll ────────────────────
@@ -595,14 +636,20 @@ function safeUrl(u) {
         var key = find(opts);
         var item = key ? DATA.products[key] : null;
         var q = item ? item.stock : 0;
-        var out = !item || (q !== null && q <= 0);
+        var date = item && item.backorder;
+        var out = !item || (q !== null && q <= 0 && !date);
+        var note = document.getElementById('backorder-note');
+        if (note) {
+          note.hidden = !date;
+          note.querySelector('[data-backorder-text]').textContent = !date ? '' : q !== null && q <= 0 ? tr('You pay now; we ship by {date}.', { date: shipDate(date) }) : tr('Orders beyond the stock shown ship by {date}.', { date: shipDate(date) });
+        }
         product.setAttribute('data-slug', key || productSlug);
         product.querySelectorAll('[data-opt-value]').forEach(function (el) { el.textContent = opts[+el.getAttribute('data-opt-value')] ? ': ' + opts[+el.getAttribute('data-opt-value')] : ''; });
         // Pills whose combination with the other choices is sold out are struck through (still selectable).
         product.querySelectorAll('input[data-opt]').forEach(function (inp) {
           var i = +inp.getAttribute('data-opt'), trial = opts.slice(); trial[i] = inp.value;
           var k = find(trial), st = k ? DATA.products[k].stock : 0;
-          inp.parentElement.classList.toggle('oos', !k || (st !== null && st <= 0));
+          inp.parentElement.classList.toggle('oos', !k || (st !== null && st <= 0 && !DATA.products[k].backorder));
         });
         var price = document.getElementById('product-price');
         if (price && item) {
@@ -612,8 +659,8 @@ function safeUrl(u) {
           if (was) { var onSale = item.wasCents && item.wasCents > item.priceCents; was.hidden = !onSale; was.textContent = onSale ? fiat(item.wasCents, item.wasSats) : ''; if (pill) { pill.hidden = !onSale; pill.textContent = onSale ? tr('Save {percent}%', { percent: Math.max(1, Math.round((1 - item.priceCents / item.wasCents) * 100)) }) : ''; } }
         }
         var badge = document.getElementById('stock-badge');
-        if (badge) { badge.textContent = item ? stockText(q) : tr('Unavailable'); badge.className = 'stock-badge ' + (q === null ? 'unknown' : out ? 'out' : 'in'); }
-        if (qtyInput) { var cap = Math.max(1, Math.min(DATA.maxPerPiece, q === null ? DATA.maxPerPiece : q)); qtyInput.max = String(cap); if (readQty() > cap) qtyInput.value = String(cap); }
+        if (badge) { badge.textContent = !item ? tr('Unavailable') : date && q !== null && q <= 0 ? tr('On backorder') : stockText(q); badge.className = 'stock-badge ' + (q === null ? 'unknown' : out ? 'out' : 'in'); }
+        if (qtyInput) { var cap = Math.max(1, Math.min(DATA.maxPerPiece, q === null || date ? DATA.maxPerPiece : q)); qtyInput.max = String(cap); if (readQty() > cap) qtyInput.value = String(cap); }
         product.querySelectorAll('[data-add-to-cart],[data-buy-now]').forEach(function (btn) {
           btn.disabled = out;
           btn.setAttribute(btn.hasAttribute('data-buy-now') ? 'data-buy-now' : 'data-add-to-cart', key || '');
@@ -637,6 +684,7 @@ function safeUrl(u) {
   var show = function (el, msg) { if (el) { el.textContent = msg || ''; el.hidden = !msg; } };
   function stockText(slug) {
     var p = DATA.products[slug];
+    if (p && p.backorder && p.stock !== null && p.stock <= 0) return tr('On backorder');
     return !p || p.stock === null || p.stock === undefined ? tr('Ask about stock') : tr('{n} available', { n: p.stock });
   }
   function renderLines(editable) {
@@ -657,7 +705,8 @@ function safeUrl(u) {
       art.dataset.qty = String(l.quantity);
       frag.querySelector('[data-line-name]').textContent = l.name;
       var vEl = frag.querySelector('[data-line-variant]');
-      if (vEl) { var vt = [l.variant, l.planLabel, l.amountLabel, l.preorder ? tr('Pre-order: {date}', { date: l.preorder }) : ''].filter(Boolean).join(' · '); vEl.textContent = vt; vEl.hidden = !vt; }
+      art.dataset.backorder = l.backorder;
+      if (vEl) { var vt = [l.variant, l.planLabel, l.amountLabel, l.preorder ? tr('Pre-order: {date}', { date: l.preorder }) : '', backorderLabel(l)].filter(Boolean).join(' · '); vEl.textContent = vt; vEl.hidden = !vt; }
       art.dataset.plan = l.plan ? String(l.plan) : '';
       art.dataset.amount = l.amount !== null && l.amount !== undefined ? String(l.amount) : '';
       var img = frag.querySelector('[data-line-image]');
@@ -690,23 +739,53 @@ function safeUrl(u) {
     if (l.amount !== null && l.amount !== undefined) out.amount = l.amount;
     return out;
   }
-  /** The discount row's label: codes and automatic discounts, the subscription saving, or both. */
-  function discountLabel(r) {
-    var sub = r.subscriptionCents || 0;
-    if (!sub) return r.title || tr('Discount');
-    return r.discountCents > sub ? (r.title || tr('Discount')) + ' + ' + tr('Subscribe and save') : tr('Subscribe and save');
-  }
-
   // ── Discounts ─────────────────────────────────────────────────────────
   // The server prices every discount; this only asks it what the cart would get.
+  // Several codes are kept and sent as one comma separated list.
   var CODE_KEY = 'bitpify.discount';
-  function storedCode() { try { return sessionStorage.getItem(CODE_KEY) || ''; } catch (e) { return ''; } }
-  function storeCode(code) { try { if (code) sessionStorage.setItem(CODE_KEY, code); else sessionStorage.removeItem(CODE_KEY); } catch (e) { /* private mode */ } }
+  var MAX_CODES = 5;
+  function codeList(text) {
+    return String(text || '').toUpperCase().split(',').filter(function (c, i, all) { return /^[A-Z0-9_-]{3,40}$/.test(c) && all.indexOf(c) === i; }).slice(0, MAX_CODES);
+  }
+  function storedCodes() { try { return codeList(sessionStorage.getItem(CODE_KEY)); } catch (e) { return []; } }
+  function storeCodes(codes) { try { if (codes.length) sessionStorage.setItem(CODE_KEY, codes.join(',')); else sessionStorage.removeItem(CODE_KEY); } catch (e) { /* private mode */ } }
+  function codeMessages(r) {
+    // Each message says which code it is about: it may not be the one just typed.
+    var all = (r.codeErrors || []).map(function (e) { return e.code + ': ' + e.message; });
+    return all.length ? all.join(' ') : r.codeError || '';
+  }
+  /** The entered codes, each with its Remove button. */
+  function showCodeTags(box, codes, onRemove) {
+    if (!box) return;
+    box.hidden = !codes.length;
+    box.replaceChildren();
+    codes.forEach(function (code) {
+      var tag = document.createElement('p'); tag.className = 'discount-tag';
+      var name = document.createElement('span'); name.textContent = code;
+      var remove = document.createElement('button'); remove.type = 'button'; remove.className = 'link-btn'; remove.textContent = tr('Remove');
+      remove.setAttribute('aria-label', tr('Remove the discount code') + ' ' + code);
+      remove.addEventListener('click', function () { onRemove(code); });
+      tag.appendChild(name); tag.appendChild(remove); box.appendChild(tag);
+    });
+  }
+  /** One row for each discount the server says these lines get. */
+  function showDiscounts(box, r, rowClass, labelClass) {
+    if (!box) return;
+    var rows = (r.discounts || []).filter(function (d) { return d.amountCents > 0; });
+    box.replaceChildren();
+    rows.forEach(function (d) {
+      var row = document.createElement('div'); row.className = rowClass;
+      var label = document.createElement('span'); label.className = labelClass; label.textContent = d.subscription ? tr('Subscribe and save') : d.title || tr('Discount');
+      var amount = document.createElement('span'); amount.textContent = '−' + fiat(d.amountCents);
+      row.appendChild(label); row.appendChild(amount); box.appendChild(row);
+    });
+    box.hidden = !rows.length;
+  }
   var previewSeq = 0;
-  function previewDiscount(lines, code, extra) {
+  function previewDiscount(lines, codes, extra) {
     var seq = ++previewSeq;
-    var body = { lines: lines, code: code || undefined };
-    if (extra) { body.country = extra.country || undefined; body.shippingRate = extra.shippingRate || undefined; if (extra.tip) body.tip = extra.tip; }
+    var body = { lines: lines, codes: codes.length ? codes : undefined };
+    if (extra) { body.country = extra.country || undefined; body.shippingRate = extra.shippingRate || undefined; if (extra.tip) body.tip = extra.tip; if (extra.useCredit) body.useCredit = true; if (extra.giftCard) body.giftCard = extra.giftCard; }
     return fetch('/api/cms/discounts/preview', {
       method: 'POST',
       credentials: 'same-origin',
@@ -726,12 +805,13 @@ function safeUrl(u) {
     var message = document.getElementById('cart-message');
     var codeInput = document.getElementById('cart-code');
     var codeError = document.getElementById('cart-code-error');
-    function showCodeTag(code) {
-      var tag = document.getElementById('cart-code-tag'), entry = document.getElementById('cart-code-entry');
-      if (tag) tag.hidden = !code;
-      if (entry) entry.hidden = !!code;
-      var name = document.getElementById('cart-code-name');
-      if (name) name.textContent = code || '';
+    function showCartCodes(codes) {
+      showCodeTags(document.getElementById('cart-code-tag'), codes, function (code) {
+        var rest = storedCodes().filter(function (c) { return c !== code; });
+        storeCodes(rest); showCartCodes(rest); show(codeError, ''); renderCart(); if (codeInput) codeInput.focus();
+      });
+      var entry = document.getElementById('cart-code-entry');
+      if (entry) entry.hidden = codes.length >= MAX_CODES;
     }
     var renderCart = function () {
       var cart = renderLines(true);
@@ -754,18 +834,14 @@ function safeUrl(u) {
       if (cart.removed.length && message && message.hidden) show(message, removedText(cart.removed));
       var dRow = document.getElementById('cart-discount');
       if (!has) { if (dRow) dRow.hidden = true; showFreeShipping(null); return; }
-      var code = storedCode();
-      previewDiscount(cart.lines.map(apiLine), code || null).then(function (r) {
+      var codes = storedCodes();
+      previewDiscount(cart.lines.map(apiLine), codes).then(function (r) {
         if (!r) return;
-        if (code && r.codeError) { storeCode(''); showCodeTag(''); show(codeError, r.codeError); }
-        else if (code && r.code) showCodeTag(r.code);
+        if (codes.length && r.codes) { storeCodes(r.codes); showCartCodes(r.codes); }
+        if (codes.length && r.codeError) show(codeError, codeMessages(r));
         var on = r.discountCents > 0;
-        if (dRow) dRow.hidden = !on;
-        if (on) {
-          document.getElementById('cart-discount-label').textContent = discountLabel(r);
-          document.getElementById('cart-discount-fiat').textContent = '−' + fiat(r.discountCents);
-          if (totalEl) totalEl.textContent = fiat(r.totalCents);
-        }
+        if (dRow) { if (on) showDiscounts(dRow, r, 'spread summary-discount', 'muted'); else dRow.hidden = true; }
+        if (on && totalEl) totalEl.textContent = fiat(r.totalCents);
         showFreeShipping(r);
       });
     };
@@ -773,11 +849,12 @@ function safeUrl(u) {
       var applied = setQuantity(slug, want);
       var p = DATA.products[slug];
       if (want > applied && applied > 0) {
-        show(message, p && p.stock !== null && p.stock !== undefined && p.stock < DATA.maxPerPiece
+        show(message, p && !p.backorder && p.stock !== null && p.stock !== undefined && p.stock < DATA.maxPerPiece
           ? tr('That is the published stock for this piece. Stock is confirmed again before invoicing.')
           : tr('That is the most you can order of one piece.'));
       } else show(message, '');
     };
+    showCartCodes(storedCodes());
     renderCart();
     window.addEventListener('bitpify:cart', renderCart);
     linesEl.addEventListener('click', function (e) {
@@ -804,13 +881,21 @@ function safeUrl(u) {
       if (!/^[A-Z0-9_-]{3,40}$/.test(code)) { show(codeError, tr('This code isn’t valid.')); return; }
       var cart = renderLines(true);
       if (!cart || !cart.lines.length) return;
+      var codes = storedCodes();
+      if (codes.indexOf(code) >= 0) { if (codeInput) codeInput.value = ''; return; }
+      if (codes.length >= MAX_CODES) { show(codeError, tr('You can use up to {n} discount codes on one order.', { n: MAX_CODES })); return; }
       var btn = document.getElementById('cart-code-apply');
       if (btn) btn.disabled = true;
-      previewDiscount(cart.lines.map(apiLine), code).then(function (r) {
+      previewDiscount(cart.lines.map(apiLine), codes.concat(code)).then(function (r) {
         if (btn) btn.disabled = false;
         if (!r) return;
-        if (r.codeError || !r.code) { show(codeError, r.codeError || tr('This code can’t be used on this cart.')); return; }
-        storeCode(r.code);
+        if (!r.codes || r.codes.indexOf(code) < 0) {
+          var mine = (r.codeErrors || []).filter(function (e) { return e.code === code; })[0];
+          show(codeError, (mine && mine.message) || r.codeError || tr('This code can’t be used on this cart.'));
+          return;
+        }
+        // The new code may have replaced an earlier one that saves less: say so.
+        storeCodes(r.codes); showCartCodes(r.codes); show(codeError, codeMessages(r));
         if (codeInput) codeInput.value = '';
         renderCart();
       });
@@ -818,8 +903,6 @@ function safeUrl(u) {
     var cartApply = document.getElementById('cart-code-apply');
     if (cartApply) cartApply.addEventListener('click', applyCartCode);
     if (codeInput) codeInput.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); applyCartCode(); } });
-    var cartRemove = document.getElementById('cart-code-remove');
-    if (cartRemove) cartRemove.addEventListener('click', function () { storeCode(''); showCodeTag(''); show(codeError, ''); renderCart(); if (codeInput) codeInput.focus(); });
   }
 
   // ── Cart drawer (theme setting "Cart type: Drawer") ───────────────────
@@ -856,7 +939,7 @@ function safeUrl(u) {
       var frag = tpl.content.cloneNode(true), art = frag.querySelector('[data-line]');
       art.dataset.slug = l.slug; art.dataset.qty = String(l.quantity);
       frag.querySelector('[data-line-name]').textContent = l.name;
-      var v = frag.querySelector('[data-line-variant]'); if (v) { var vt2 = [l.variant, l.planLabel, l.amountLabel].filter(Boolean).join(' · '); v.textContent = vt2; v.hidden = !vt2; }
+      var v = frag.querySelector('[data-line-variant]'); if (v) { var vt2 = [l.variant, l.planLabel, l.amountLabel, backorderLabel(l)].filter(Boolean).join(' · '); v.textContent = vt2; v.hidden = !vt2; }
       var img = frag.querySelector('[data-line-image]'); if (l.image) { img.src = l.image; img.alt = l.name; } else img.remove();
       var qi = frag.querySelector('[data-line-qty-input]'); qi.value = String(l.quantity); qi.max = String(capFor(l.slug)); qi.setAttribute('aria-label', tr('Quantity for {name}', { name: l.name }));
       frag.querySelector('[data-line-total]').textContent = fiat(l.lineCents, l.lineSats);
@@ -867,12 +950,10 @@ function safeUrl(u) {
     if (cart.removed.length) drawerNote(removedText(cart.removed));
     if (!has) return;
     var seq = ++drawerSeq;
-    previewDiscount(cart.lines.map(apiLine), null).then(function (r) {
+    previewDiscount(cart.lines.map(apiLine), []).then(function (r) {
       if (!r || seq !== drawerSeq || !drawerEl()) return;
       if (r.discountCents > 0) {
-        dq('[data-drawer-discount-label]').textContent = discountLabel(r);
-        dq('[data-drawer-discount-fiat]').textContent = '−' + fiat(r.discountCents);
-        dRow.hidden = false;
+        showDiscounts(dRow, r, 'cd-row', '');
         dq('[data-drawer-total]').textContent = fiat(r.totalCents);
       }
     });
@@ -1045,6 +1126,8 @@ function safeUrl(u) {
         var plan = Number(n.dataset.plan), out = { slug: n.dataset.slug, qty: Number(n.dataset.qty) };
         if (plan > 0) out.plan = plan;
         if (n.dataset.amount) out.amount = Number(n.dataset.amount);
+        // The ship date this page shows for the line: the server refuses a backorder the buyer was not shown.
+        if (n.dataset.backorder) out.backorder = n.dataset.backorder;
         return out;
       });
     }
@@ -1091,9 +1174,11 @@ function safeUrl(u) {
       var tip = selectedTip();
       if (tip === 'bad') return { errors: [{ field: 'tip', msg: tr('Enter the tip as an amount, like 2.00, or pick another option.') }] };
       if (tip) payload.tip = tip;
-      if (appliedCode) payload.discountCode = appliedCode;
+      if (appliedCodes.length) payload.discountCodes = appliedCodes;
       var rate = selectedRate();
       if (rate) payload.shippingRate = rate;
+      if (checked('use-credit')) payload.useCredit = true;
+      if (appliedGift) payload.giftCard = appliedGift;
       return { payload: payload };
     }
     function showErrors(errors) {
@@ -1156,7 +1241,7 @@ function safeUrl(u) {
         if (r.status === 201 && r.body.orderId && r.body.receiptToken) {
           writeLines([]);
           forgetCheckoutToken();
-          storeCode('');
+          storeCodes([]);
           // The server only returns a checkout URL on the BTCPay origin. Anything else
           // keeps the manual flow: the receipt token stays in the fragment.
           var pay = r.body.checkoutUrl;
@@ -1168,16 +1253,34 @@ function safeUrl(u) {
           return;
         }
         if (r.status === 409 && r.body.error === 'discount_unavailable') {
-          setCode(''); show(discountError, tr('That discount just ran out, so it was removed. Check the new total and send again.'));
+          setCodes([]); show(discountError, tr('That discount just ran out, so it was removed. Check the new total and send again.'));
           return;
         }
+        if (r.status === 429 && r.body.error === 'gift_card_rate_limited') { show(giftError, tr('Too many tries. Wait a few minutes.')); return; }
+        if (r.status === 400 && r.body.field === 'giftCard') { setGift(''); show(giftError, tr('This gift card code can’t be used.')); refreshTotals(); return; }
+        if (r.status === 400 && r.body.field === 'balance') { show(formError, tr('Store credit and gift cards can’t pay for a gift card. Remove them to send this order.')); return; }
+        if (r.status === 409 && r.body.error === 'balance_changed') { show(formError, tr('Your balance changed. Check the new total and send again.')); refreshTotals(); return; }
         if (r.status === 409 && r.body.error === 'price_changed') { show(formError, r.body.message || tr('The price of an item changed. Check your cart and send again.')); refreshTotals(); return; }
+        if (r.status === 409 && r.body.error === 'backorder_changed') {
+          // Show what is true now; sending again then accepts that date.
+          var item = DATA.products[r.body.slug];
+          if (item) { item.stock = r.body.stock; item.backorder = r.body.backorder || ''; }
+          renderLines(false); refreshTotals();
+          show(formError, r.body.backorder ? tr('Some items are now on backorder. Check the ship date in your order, then send again.') : tr('That quantity is no longer available.'));
+          return;
+        }
         if (r.status === 409) { lineError(r.body.slug || '', tr('That quantity is no longer available.')); return; }
         if (r.status === 400) {
           var f = r.body.field || '';
           if (f === 'lines.amount') { lineError(r.body.slug || '', (r.body.message || tr('Check the price you entered.')) + ' ' + tr('Change it on the product page.')); return; }
           if (f === 'tip') { show(document.getElementById('tip-error'), r.body.message || tr('Check the tip.')); refreshTotals(); return; }
-          if (f === 'discountCode') { setCode(''); show(discountError, r.body.message || tr('This code can’t be used on this order.')); return; }
+          if (f === 'discountCode') {
+            setCodes(r.body.code ? appliedCodes.filter(function (c) { return c !== r.body.code; }) : []);
+            var why = r.body.message || tr('This code can’t be used on this order.');
+            show(discountError, why);
+            refreshTotals().then(function () { show(discountError, why); });
+            return;
+          }
           if (f === 'shippingRate') { show(document.getElementById('shipping-error'), r.body.message || tr('Pick a shipping option.')); refreshTotals(); return; }
           if (f === 'buyer.country' && r.body.message) { setError('f-country', r.body.message); document.getElementById('f-country').focus(); return; }
           if (f.indexOf('lines') === 0) lineError(r.body.slug || '', tr('This piece is no longer for sale. Remove it from your cart.'));
@@ -1203,39 +1306,55 @@ function safeUrl(u) {
     });
 
     // Discount code: checked by the server against the current lines.
-    var appliedCode = '';
+    var appliedCodes = [];
     var codeInput = document.getElementById('discount-code');
     var discountError = document.getElementById('discount-error');
-    var refreshTotals = function (tryCode) {
+    // A gift card code pays; it is checked by the server, kept in memory only and never stored in the browser.
+    var appliedGift = '';
+    var giftInput = document.getElementById('gift-code');
+    var giftError = document.getElementById('gift-error');
+    function setGift(code) {
+      appliedGift = code;
+      var tag = document.getElementById('gift-tag');
+      if (!tag) return;
+      tag.hidden = !code;
+      document.getElementById('gift-tag-code').textContent = code ? '····' + code.replace(/[\s-]/g, '').slice(-4).toUpperCase() : '';
+      if (code) giftInput.value = '';
+    }
+    var refreshTotals = function (tryCodes, tryGift) {
       var lines = currentLines();
       var dLines = document.getElementById('discount-lines');
       if (!lines.length) { if (dLines) dLines.hidden = true; showFreeShipping(null); return Promise.resolve(); }
-      var code = tryCode !== undefined ? tryCode : appliedCode;
+      var codes = tryCodes || appliedCodes;
       var tip = selectedTip();
       show(document.getElementById('tip-error'), tip === 'bad' ? 'Enter the tip as an amount, like 2.00.' : '');
-      return previewDiscount(lines, code, { country: clean(val('f-country')), shippingRate: selectedRate(), tip: tip === 'bad' ? null : tip }).then(function (r) {
+      return previewDiscount(lines, codes, { country: clean(val('f-country')), shippingRate: selectedRate(), tip: tip === 'bad' ? null : tip, useCredit: checked('use-credit'), giftCard: tryGift || appliedGift }).then(function (r) {
         if (!r) return;
-        if (code && r.codeError) {
-          show(discountError, r.codeError);
-          if (tryCode === undefined) setCode('');
-          if (r.subtotalCents === undefined) return;
-        } else if (code && r.code) { setCode(r.code); show(discountError, ''); }
+        if (r.balanceError) show(formError, tr('Store credit and gift cards can’t pay for a gift card. Remove them to send this order.'));
+        if (r.giftError) { setGift(''); show(giftError, r.giftError === 'rate' ? tr('Too many tries. Wait a few minutes.') : tr('This gift card code can’t be used.')); }
+        else if (tryGift && r.giftCents > 0) { setGift(tryGift); show(giftError, ''); }
+        if (codes.length) {
+          if (r.codes) setCodes(r.codes);
+          show(discountError, r.codeError ? codeMessages(r) : '');
+        }
         if (r.subtotalCents === undefined) return;
         setDigitalOnly(r.digitalOnly);
         renderShipping(r.shipping);
         var on = r.discountCents > 0, ship = r.shippingCents !== null && r.shippingCents !== undefined, tipOn = r.tipCents > 0;
-        if (dLines) dLines.hidden = !on && !ship && !tipOn;
+        var creditOn = r.creditCents > 0, giftOn = r.giftCents > 0, paidOn = creditOn || giftOn;
+        if (dLines) dLines.hidden = !on && !ship && !tipOn && !paidOn;
+        var creditRow = document.getElementById('credit-row'), dueRow = document.getElementById('due-row');
+        if (creditRow) { creditRow.hidden = !creditOn; if (creditOn) document.getElementById('credit-fiat').textContent = '−' + fiat(r.creditCents); }
+        if (dueRow) { dueRow.hidden = !paidOn; if (paidOn) document.getElementById('due-fiat').textContent = fiat(r.dueCents); }
+        var giftRow = document.getElementById('gift-row');
+        if (giftRow) { giftRow.hidden = !giftOn; if (giftOn) document.getElementById('gift-fiat').textContent = '−' + fiat(r.giftCents); }
         var tipRow = document.getElementById('tip-row');
         if (tipRow) { tipRow.hidden = !tipOn; if (tipOn) document.getElementById('tip-fiat').textContent = fiat(r.tipCents); }
         if (r.tipError) show(document.getElementById('tip-error'), r.tipError);
         (r.lineErrors || []).forEach(function (x) { lineError(x.slug, x.message + ' ' + tr('Change it on the product page.')); });
         document.getElementById('subtotal-fiat').textContent = fiat(r.subtotalCents);
         var dRow = document.getElementById('discount-row');
-        if (dRow) dRow.hidden = !on;
-        if (on) {
-          document.getElementById('discount-label').textContent = discountLabel(r);
-          document.getElementById('discount-fiat').textContent = '−' + fiat(r.discountCents);
-        }
+        if (dRow) { if (on) showDiscounts(dRow, r, 'spread discount-line', 'muted'); else dRow.hidden = true; }
         var sRow = document.getElementById('shipping-row');
         if (sRow) sRow.hidden = !ship;
         if (ship) {
@@ -1286,6 +1405,15 @@ function safeUrl(u) {
       });
       applyKind();
     }
+    var giftApply = document.getElementById('gift-apply');
+    if (giftApply) {
+      var tryGiftCode = function () { var v = clean(giftInput.value); if (v) refreshTotals(undefined, v); };
+      giftApply.addEventListener('click', tryGiftCode);
+      giftInput.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); tryGiftCode(); } });
+      document.getElementById('gift-remove').addEventListener('click', function () { setGift(''); show(giftError, ''); refreshTotals(); });
+    }
+    var useCredit = document.getElementById('use-credit');
+    if (useCredit) useCredit.addEventListener('change', function () { refreshTotals(); });
     var countryEl = document.getElementById('f-country');
     if (countryEl) countryEl.addEventListener('change', function () { setError('f-country', ''); refreshTotals(); });
     var shipOpts = document.getElementById('shipping-options');
@@ -1301,36 +1429,37 @@ function safeUrl(u) {
         refreshTotals();
       });
     }
-    function setCode(code) {
-      appliedCode = code || '';
-      storeCode(appliedCode);
-      var tag = document.getElementById('discount-tag');
-      if (tag) tag.hidden = !appliedCode;
-      var tagCode = document.getElementById('discount-tag-code');
-      if (tagCode) tagCode.textContent = appliedCode;
+    function setCodes(codes) {
+      appliedCodes = codes.slice();
+      storeCodes(appliedCodes);
+      showCodeTags(document.getElementById('discount-tag'), appliedCodes, function (code) {
+        setCodes(appliedCodes.filter(function (c) { return c !== code; })); show(discountError, ''); refreshTotals(); if (codeInput) codeInput.focus();
+      });
       var entry = document.querySelector('.discount-entry');
-      if (entry) entry.hidden = !!appliedCode;
-      if (codeInput && appliedCode) codeInput.value = '';
+      if (entry) entry.hidden = appliedCodes.length >= MAX_CODES;
     }
     var applyCode = function () {
       var code = clean(codeInput && codeInput.value).toUpperCase();
       show(discountError, '');
       if (!code) { show(discountError, 'Enter a discount code.'); return; }
       if (!/^[A-Z0-9_-]{3,40}$/.test(code)) { show(discountError, 'This code isn’t valid.'); return; }
+      if (appliedCodes.indexOf(code) >= 0) { if (codeInput) codeInput.value = ''; return; }
+      if (appliedCodes.length >= MAX_CODES) { show(discountError, tr('You can use up to {n} discount codes on one order.', { n: MAX_CODES })); return; }
       var btn = document.getElementById('discount-apply');
       if (btn) btn.disabled = true;
-      refreshTotals(code).then(function () { if (btn) btn.disabled = false; });
+      refreshTotals(appliedCodes.concat(code)).then(function () {
+        if (btn) btn.disabled = false;
+        if (codeInput && appliedCodes.indexOf(code) >= 0) codeInput.value = '';
+      });
     };
     var applyBtn = document.getElementById('discount-apply');
     if (applyBtn) applyBtn.addEventListener('click', applyCode);
     if (codeInput) codeInput.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); applyCode(); } });
-    var removeBtn = document.getElementById('discount-remove');
-    if (removeBtn) removeBtn.addEventListener('click', function () { setCode(''); show(discountError, ''); refreshTotals(); if (codeInput) codeInput.focus(); });
 
     renderLines(false);
     var fromUrl = new URLSearchParams(location.search).get('discount');
-    var startCode = (fromUrl || storedCode() || '').toUpperCase();
-    if (startCode && /^[A-Z0-9_-]{3,40}$/.test(startCode)) refreshTotals(startCode); else refreshTotals();
+    var startCodes = codeList(fromUrl).concat(storedCodes()).filter(function (c, i, all) { return all.indexOf(c) === i; }).slice(0, MAX_CODES);
+    refreshTotals(startCodes);
     window.addEventListener('bitpify:cart', function () { renderLines(false); refreshTotals(); });
 
     // Signed-in account: fill empty fields from the saved default address.
@@ -1361,7 +1490,7 @@ function safeUrl(u) {
       var email = clean(val('f-email')).toLowerCase();
       var lines = currentLines();
       if (!saveDraft || !EMAIL.test(email) || !lines.length) return;
-      var body = JSON.stringify({ token: checkoutToken(true), email: email, name: clean(val('f-name')), country: clean(val('f-country')), lines: lines, discountCode: appliedCode || '' });
+      var body = JSON.stringify({ token: checkoutToken(true), email: email, name: clean(val('f-name')), country: clean(val('f-country')), lines: lines, discountCode: appliedCodes.join(',') });
       if (body === lastSent) return;
       lastSent = body;
       fetch('/api/cms/checkouts', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: body, keepalive: true }).catch(function () { /* best effort */ });
@@ -1396,21 +1525,27 @@ function safeUrl(u) {
           var list = document.getElementById('summary-lines');
           s.lines.forEach(function (l) {
             var li = document.createElement('li');
-            var name = document.createElement('span'); name.textContent = l.qty + ' × ' + l.name;
+            var name = document.createElement('span'); name.textContent = l.qty + ' × ' + l.name + (l.backorderQty ? ' · ' + tr('{n} on backorder, ships by {date}', { n: l.backorderQty, date: shipDate(l.backorderDate) }) : '');
             var price = document.createElement('span'); price.textContent = fiat(l.lineCents);
             li.appendChild(name); li.appendChild(price); list.appendChild(li);
           });
-          if (s.discountCents) {
+          (s.discounts || (s.discountCents ? [{ title: s.discountTitle, amountCents: s.discountCents }] : [])).forEach(function (d) {
             var dl = document.createElement('li');
-            var dn = document.createElement('span'); dn.textContent = tr('Discount') + (s.discountTitle ? ' (' + s.discountTitle + ')' : '');
-            var dp = document.createElement('span'); dp.textContent = '−' + fiat(s.discountCents);
+            var dn = document.createElement('span'); dn.textContent = tr('Discount') + (d.title ? ' (' + d.title + ')' : '');
+            var dp = document.createElement('span'); dp.textContent = d.freeShipping ? tr('Free shipping') : '−' + fiat(d.amountCents);
             dl.appendChild(dn); dl.appendChild(dp); list.appendChild(dl);
-          }
+          });
           if (s.tipCents) {
             var pl = document.createElement('li');
             var pn = document.createElement('span'); pn.textContent = tr('Tip');
             var pp = document.createElement('span'); pp.textContent = fiat(s.tipCents);
             pl.appendChild(pn); pl.appendChild(pp); list.appendChild(pl);
+          }
+          if (s.tenderCents) {
+            var cl = document.createElement('li');
+            var cn = document.createElement('span'); cn.textContent = tr('Balance applied');
+            var cp = document.createElement('span'); cp.textContent = fiat(s.tenderCents);
+            cl.appendChild(cn); cl.appendChild(cp); list.appendChild(cl);
           }
           if (s.tax) {
             var tl = document.createElement('li');

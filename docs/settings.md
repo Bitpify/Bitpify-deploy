@@ -9,13 +9,17 @@ The rule: the owner edits business settings in the admin; platform and security 
 | Store name, contact email, low-stock alert | Settings → Store details | In the admin |
 | Search engine description | Settings → Store details | In the admin (part 1) |
 | Time zone | Settings → Store details | In the admin (part 1) |
+| Backorders: the ship date of a product or variant (none by default) | Inventory, or the product CSV | In the admin |
 | Order limits (per item, per email, per IP) | Settings → Order limits | In the admin (part 1) |
 | Logo, favicon, menus, announcement, colors, fonts, tagline and footer text | Online store → Themes | In the admin |
 | Password protection (on/off, the store password, the message on the password page) | Online store → Preferences | In the admin |
 | Page caching (on/off, how long a copy is kept; off by default, see [html-caching.md](html-caching.md)) | Online store → Preferences | In the admin |
 | AI shopping agents (UCP read-only catalog; off by default, see [ucp.md](ucp.md)) | Online store → Preferences | In the admin |
+| Product feed for shopping services (off by default, see [product-feed.md](product-feed.md)) | Online store → Preferences | In the admin |
+| Admin API: on/off and tokens (owner only; off by default, see [api.md](api.md)) | Settings → API access | In the admin |
 | Languages: default language, other languages, language switcher (one language by default, see [i18n.md](i18n.md)) | Online store → Preferences | In the admin |
 | Machine translation monthly limit (characters a month, default 500,000; 0 = no limit; see [i18n.md](i18n.md)) | Online store → Preferences → Languages → Translate missing text (owner only) | In the admin |
+| Custom fields for products and collections (which exist; their values are on each product and collection) | Settings → Custom fields (owner) | In the admin |
 | Abandoned checkouts (save carts that get an email but no order) | Settings → Checkout text | In the admin |
 | Shipping zones, rates, carriers | Settings → Shipping | In the admin |
 | A rate's delivery: to an address, pickup (area shown before payment; address and instructions shown once paid) or locker / parcel shop | Settings → Shipping → a zone's rates | In the admin |
@@ -33,6 +37,8 @@ The rule: the owner edits business settings in the admin; platform and security 
 | Email sender (`MAIL_FROM`) | Settings → Notifications & integrations (owner, password) | In the admin (part 2); the domain must be verified with the mail provider |
 | Optional checkout checkbox, "Why shop with us" points | Settings → Checkout text | In the admin (part 2) |
 | Phone number at checkout (required, optional, not asked) | Settings → Checkout text | In the admin |
+| Store credit (on/off, off by default; outstanding total) | Settings → Store credit (owner) | In the admin |
+| Gift cards (on/off, off by default; outstanding total) | Settings → Gift cards (owner) | In the admin |
 | Tips at checkout (on/off, up to three percentages, custom amount, largest tip) | Settings → Checkout text | In the admin |
 | Pay what you want (minimum, suggested price, maximum) | Products → the product → Pricing | In the admin |
 | Header navigation links | Online store → Themes → menus | In the admin (theme editor) |

@@ -23,9 +23,12 @@ import { Icon } from '../views/ui';
 import { ProductCard } from '../views/shop';
 import { ReviewForm, ReviewItem, Stars, type ReviewsCtx } from '../views/reviews';
 import { roundRating } from '../core/reviews';
+import { ContactForm } from '../views/contact';
+import { FieldText } from '../views/customFields';
+import type { FieldResource, FieldValue } from '../core/customFields';
 import { imageSrcSet, SIZES } from '../core/images';
 import { countParts } from './figures';
-import { SOCIAL, videoSource, type Group, type Node, type Theme } from './schema';
+import { SOCIAL, videoSource, type Group, type Link, type Node, type Theme } from './schema';
 import { themeCss, THEME_CSS } from './css';
 import { dateLocale, t } from '../i18n/index.ts';
 
@@ -51,6 +54,8 @@ export type RenderCtx = {
   products?: Product[];
   collections?: Collection[];
   stock?: Record<string, number | null>;
+  /** Ship dates of the keys (and product slugs) on backorder (core/stock.ts readShopStock). */
+  backorder?: Record<string, string>;
   rate?: BtcRate | null;
   /** Blogs and their live posts, newest first, for the blog posts section. */
   blogs?: Blog[];
@@ -61,8 +66,12 @@ export type RenderCtx = {
   related?: Product[];
   /** The product's reviews, while Settings → Product reviews is on (views/reviews.tsx). */
   reviews?: ReviewsCtx | null;
+  /** The custom fields of the product or collection being shown, for the custom field section. */
+  fields?: { resource: FieldResource; values: FieldValue[] };
   /** The page itself (product, product grid or page text), drawn by a template's main section. */
   main?: Child;
+  /** The Turnstile site key for the contact form; empty in local development. */
+  turnstileKey: string;
   /** The password page: where to go after the password, and a wrong-password message. */
   password?: { next: string; error?: string };
 };
@@ -239,7 +248,7 @@ const FeaturedProducts: SectionFC = ({ n, ctx }) => {
         <div class="t-head">{s.heading ? <h2 class="t-heading">{s.heading}</h2> : <span />}{s.view_all ? <a href={viewAll}>{col ? t('View all →') : t('All products →')}</a> : null}</div>
       ) : null}
       {list.length
-        ? <div class="p-grid" style={`--cols:${s.columns};--cols-m:${s.columns_mobile}`}>{list.map((p) => <ProductCard p={p} stock={ctx.stock?.[p.slug] ?? null} rate={ctx.rate ?? null} />)}</div>
+        ? <div class="p-grid" style={`--cols:${s.columns};--cols-m:${s.columns_mobile}`}>{list.map((p) => <ProductCard p={p} stock={ctx.stock?.[p.slug] ?? null} backorder={!!ctx.backorder?.[p.slug]} rate={ctx.rate ?? null} />)}</div>
         : <div class="card empty"><b>{t('No products to show')}</b>{ctx.editor ? 'Publish products in Admin → Products.' : 'Check back soon.'}</div>}
     </div>
   ));
@@ -256,7 +265,7 @@ const ProductRecommendations: SectionFC = ({ n, ctx }) => {
   return wrap(n, ctx, 't-products related', (
     <div class="t-wrap">
       {s.heading ? <div class="t-head"><h2 class="t-heading">{s.heading}</h2></div> : null}
-      <div class="p-grid" style={`--cols:${s.columns};--cols-m:${s.columns_mobile}`}>{list.map((p) => <ProductCard p={p} stock={ctx.stock?.[p.slug] ?? null} rate={ctx.rate ?? null} />)}</div>
+      <div class="p-grid" style={`--cols:${s.columns};--cols-m:${s.columns_mobile}`}>{list.map((p) => <ProductCard p={p} stock={ctx.stock?.[p.slug] ?? null} backorder={!!ctx.backorder?.[p.slug]} rate={ctx.rate ?? null} />)}</div>
     </div>
   ));
 };
@@ -413,6 +422,15 @@ const Newsletter: SectionFC = ({ n, ctx }) =>
       {n.settings.heading ? <h2 class="t-heading">{n.settings.heading}</h2> : null}
       {paragraphs(n.settings.text).map((p) => <p>{p}</p>)}
       <SignupForm tag={n.settings.tag} button={n.settings.button_label} />
+    </div>
+  ));
+
+const Contact: SectionFC = ({ n, ctx }) =>
+  wrap(n, ctx, 't-contact', (
+    <div class="t-wrap">
+      {n.settings.heading ? <h2 class="t-heading">{n.settings.heading}</h2> : null}
+      {paragraphs(n.settings.text).map((p) => <p>{p}</p>)}
+      <ContactForm siteKey={ctx.editor ? '' : ctx.turnstileKey} button={n.settings.button_label} />
     </div>
   ));
 
@@ -883,17 +901,32 @@ const AnnouncementBar: SectionFC = ({ n, ctx }) => {
 const Header: SectionFC = ({ n, ctx }) => {
   const s = n.settings;
   const logo = logoUrl(ctx.theme);
-  const links = s.menu as { label: string; url: string }[];
+  const links = s.menu as Link[];
   const isOn = (url: string) => (ctx.active === 'shop' && url === '/shop' ? 'on' : '');
   return (
     <header id={`s-${n.id}`} class={`t-header scheme-${s.color_scheme}${s.sticky ? ' sticky' : ''}${s.show_line ? ' line' : ''}${s.logo_position === 'center' ? ' center' : ''}`} {...ed(ctx, 'section', n)}>
       <div class="t-wrap">
         <details class="t-menu">
           <summary aria-label={t('Menu')}><Icon name="menu" /></summary>
-          <nav class="t-menu-panel" aria-label={t('Menu')}>{links.map((l) => <a href={l.url} aria-current={isOn(l.url) ? 'true' : undefined}>{l.label}</a>)}</nav>
+          <nav class="t-menu-panel" aria-label={t('Menu')}>{links.map((l) => (<>
+            <a href={l.url} aria-current={isOn(l.url) ? 'true' : undefined}>{l.label}</a>
+            {l.links?.map((k) => <a class="sub" href={k.url} aria-current={isOn(k.url) ? 'true' : undefined}>{k.label}</a>)}
+          </>))}</nav>
         </details>
         <a href="/" class="t-logo">{logo ? <img src={logo} srcset={imageSrcSet(logo) || undefined} sizes={imageSrcSet(logo) ? SIZES.logo : undefined} alt={ctx.settings.store_name} /> : ctx.settings.store_name}</a>
-        <nav class="t-nav" aria-label={t('Main')}>{links.map((l) => <a href={l.url} class={isOn(l.url)} aria-current={isOn(l.url) ? 'true' : undefined}>{l.label}</a>)}</nav>
+        <nav class="t-nav" aria-label={t('Main')}>{links.map((l) => {
+          const a = <a href={l.url} class={isOn(l.url)} aria-current={isOn(l.url) ? 'true' : undefined}>{l.label}</a>;
+          // The link stays a link; the arrow next to it opens the sub-links (no script needed; one open at a time).
+          return l.links?.length ? (
+            <span class="t-nav-item">
+              {a}
+              <details class="t-drop" name="t-drop">
+                <summary aria-label={t('Show the {name} menu', { name: l.label })}></summary>
+                <ul>{l.links.map((k) => <li><a href={k.url} class={isOn(k.url)} aria-current={isOn(k.url) ? 'true' : undefined}>{k.label}</a></li>)}</ul>
+              </details>
+            </span>
+          ) : a;
+        })}</nav>
         <div class="s-icons">
           {s.show_search !== false ? <a class={`s-icon${ctx.active === 'search' ? ' on' : ''}`} href="/search" aria-label={t('Search')}><Icon name="search" /></a> : null}
           {s.show_account !== false ? <a class={`s-icon${ctx.active === 'account' ? ' on' : ''}`} href={ctx.customer ? '/account' : '/account/login'} aria-label={ctx.customer ? t('Your account') : t('Sign in')}><Icon name="user" /></a> : null}
@@ -938,6 +971,20 @@ const Footer: SectionFC = ({ n, ctx }) => {
   );
 };
 
+/** One custom field of the product or collection being viewed; nothing when it is empty or the page is something else. */
+const CustomField: SectionFC = ({ n, ctx }) => {
+  const s = n.settings;
+  const [resource, key] = String(s.field).split(':');
+  const f = ctx.fields && ctx.fields.resource === resource ? ctx.fields.values.find((x) => x.key === key) : undefined;
+  if (!f) return ctx.editor ? wrap(n, ctx, 't-field', <div class="t-wrap"><div class="card empty"><b>{t('Custom field')}</b>{t('Pick a field that this product or collection has filled in.')}</div></div>) : null;
+  return wrap(n, ctx, `t-field al-${s.alignment}`, (
+    <div class="t-wrap narrow" data-field={f.key}>
+      <h2 class="t-heading">{s.heading || f.label}</h2>
+      <div class="custom-long"><FieldText field={f} /></div>
+    </div>
+  ));
+};
+
 /** A template's main section: the product, the product grid or the page text, drawn by the route. */
 const MainSection: SectionFC = ({ n, ctx }) => (
   <div id={`s-${n.id}`} class="t-mainsec" {...ed(ctx, 'section', n)}>
@@ -977,11 +1024,12 @@ const PasswordMain: SectionFC = ({ n, ctx }) => {
 const RENDERERS: Record<string, SectionFC> = {
   'password-main': PasswordMain,
   'product-main': MainSection, 'collection-main': MainSection, 'page-content': MainSection,
+  'custom-field': CustomField,
   'product-recommendations': ProductRecommendations,
   'product-reviews': ProductReviews,
   'announcement-bar': AnnouncementBar, header: Header, footer: Footer,
   'image-banner': ImageBanner, slideshow: Slideshow, video: Video, 'rich-text': RichText, 'featured-products': FeaturedProducts,
-  'image-with-text': ImageWithText, 'collection-list': CollectionList, 'blog-posts': BlogPosts, multicolumn: Multicolumn, 'collapsible-content': Collapsible, newsletter: Newsletter,
+  'image-with-text': ImageWithText, 'collection-list': CollectionList, 'blog-posts': BlogPosts, multicolumn: Multicolumn, 'collapsible-content': Collapsible, newsletter: Newsletter, 'contact-form': Contact,
   hero: Hero, gallery: Gallery, panels: Panels, slogans: Slogans, globe: Globe, showcase: Showcase, 'feature-grid': FeatureGrid, timeline: Timeline, 'logo-list': LogoList, stats: Stats, pricing: Pricing, comparison: Comparison, code: Code,
 };
 

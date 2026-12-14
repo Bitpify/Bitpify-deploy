@@ -3,8 +3,9 @@
 
 import { chosenPrice, getProducts, resolveKey, splitKey, STOCK_KEY_RE, type Product } from "./catalog.ts";
 import { parseTipChoice, priceTip, tipSettings, type TipChoice } from "./pwyw.ts";
-import { cartLines, chooseDiscounts, CODE_RE, loadLiveDiscounts, loadUsage, normalizeCode, type Applied } from "./discounts.ts";
-import { defaultRate, loadZones, newPickupCode, quoteShipping, zonePhonePolicy, type QuoteRate } from "./shipping.ts";
+import { applyPriceRules, customerSegments, loadPriceRules, type Break } from "./priceRules.ts";
+import { cartLines, chooseDiscounts, CODE_RE, loadLiveDiscounts, loadUsage, MAX_CODES, normalizeCode, type Applied, type CodeError } from "./discounts.ts";
+import { defaultRate, freeShippingValue, loadZones, newPickupCode, quoteShipping, zonePhonePolicy, type QuoteRate } from "./shipping.ts";
 import { loadTaxRates, orderVatForCountry, taxMode, type OrderVat } from "./vat.ts";
 import { loadSettings } from "../lib/settings.ts";
 import { LIMITS } from "./orderLimits.ts";
@@ -13,12 +14,16 @@ import { loadIndexer, loadSealer } from "./seal.ts";
 import { isSameOrigin, json } from "./http.ts";
 import { issueCheckoutInvoice } from "../lib/autoInvoice.ts";
 import { sendReceivedEmail } from "../lib/orderEmails.ts";
-import { getOrder } from "../lib/orders.ts";
+import { getOrder, orderLink } from "../lib/orders.ts";
+import { creditOn } from "../lib/credit.ts";
+import { giftCardsOn, redeemableGiftCard } from "../lib/giftcards.ts";
+import { creditAccount } from "./ledger.ts";
 import { autoInvoiceEnabled } from "./paymentPolicy.ts";
 import type { Env } from "../types";
 import { emitWebhook } from "../lib/webhooks.ts";
 import { notifyOwner, orderReservedNotice, type WaitUntilCtx } from "./notify.ts";
 import { createReceiptToken, receiptExpiresAt, sha256Hex } from "./receipt.ts";
+import { isShipDate } from "./backorders.ts";
 import { createOrderId, getDb, reserveOrder, StockError } from "./stock.ts";
 import { AVAILABLE, isLang, type Lang } from "../i18n/index.ts";
 import { createSubscriptionId, planDiscountCents, type Plan } from "./subscriptions.ts";
@@ -70,7 +75,7 @@ export type ParsedOrder = {
    * `plan`: a subscription plan id (core/subscriptions.ts); absent = one-time purchase.
    * `amount`: pay what you want (core/pwyw.ts), the buyer's price for one item in the product's price unit.
    */
-  lines: Array<{ slug: string; quantity: number; plan?: number; amount?: number }>;
+  lines: Array<{ slug: string; quantity: number; plan?: number; amount?: number; backorder?: string }>;
   /** A tip the buyer picked (core/pwyw.ts), priced by the server; null for none. */
   tip: TipChoice | null;
   buyerName: string;
@@ -88,10 +93,14 @@ export type ParsedOrder = {
   /** The language of the checkout page (a language with a catalogue), or null: the order reads as the default language. */
   lang: Lang | null;
   turnstileToken: string;
-  /** Normalized (uppercase) discount code, or null. */
-  discountCode: string | null;
+  /** Normalized (uppercase) discount codes, without repeats, at most MAX_CODES. */
+  discountCodes: string[];
   /** The shipping rate the buyer picked (core/shipping.ts), or null for the cheapest. */
   shippingRate: number | null;
+  /** The signed-in buyer asked to pay from their store credit (lib/credit.ts). */
+  useCredit: boolean;
+  /** A gift card code to pay with (lib/giftcards.ts), as typed. */
+  giftCode: string | null;
 };
 
 export function parseOrderPayload(body: unknown): ParsedOrder | FieldError {
@@ -114,9 +123,11 @@ export function parseOrderPayload(body: unknown): ParsedOrder | FieldError {
       ackOptional: false,
       lang: null,
       turnstileToken: "",
-      discountCode: null,
+      discountCodes: [],
       shippingRate: null,
       tip: null,
+      useCredit: false,
+      giftCode: null,
     };
   }
 
@@ -160,7 +171,10 @@ export function parseOrderPayload(body: unknown): ParsedOrder | FieldError {
     if (row.plan != null && (!Number.isInteger(row.plan) || (row.plan as number) < 1)) return invalid("lines.plan");
     // A chosen amount is a whole number of minor units; its bounds are the product's (checked in placeOrder and reserveOrder).
     if (row.amount != null && (typeof row.amount !== "number" || !Number.isSafeInteger(row.amount) || row.amount < 0)) return { error: "invalid", field: "lines.amount", slug: row.slug };
+    // The ship date the buyer was shown for a backordered line; only ever compared with the shop's own.
+    if (row.backorder != null && (typeof row.backorder !== "string" || !isShipDate(row.backorder))) return invalid("lines.backorder");
     const out: ParsedOrder["lines"][number] = { slug: row.slug, quantity: row.qty as number };
+    if (row.backorder != null) out.backorder = row.backorder as string;
     if (row.plan != null) out.plan = row.plan as number;
     if (row.amount != null) out.amount = row.amount as number;
     lines.push(out);
@@ -169,12 +183,8 @@ export function parseOrderPayload(body: unknown): ParsedOrder | FieldError {
   const tip = parseTipChoice(record.tip);
   if (tip === "invalid") return invalid("tip");
 
-  let discountCode: string | null = null;
-  if (record.discountCode != null && record.discountCode !== "") {
-    const code = normalizeCode(record.discountCode);
-    if (!CODE_RE.test(code)) return invalid("discountCode");
-    discountCode = code;
-  }
+  const discountCodes = parseCodes(record.discountCodes, record.discountCode);
+  if (!discountCodes) return invalid("discountCode");
 
   let shippingRate: number | null = null;
   if (record.shippingRate != null && record.shippingRate !== "") {
@@ -198,12 +208,23 @@ export function parseOrderPayload(body: unknown): ParsedOrder | FieldError {
     buyerNote: buyerNote as string | null,
     buyerLocker: buyerLocker as string | null,
     ackOptional: ackRecord.optional === true,
+    useCredit: record.useCredit === true,
+    giftCode: record.giftCard == null || record.giftCard === "" ? null : String(record.giftCard).slice(0, 64),
     lang: isLang(record.lang) && AVAILABLE.includes(record.lang) ? record.lang : null,
     turnstileToken,
-    discountCode,
+    discountCodes,
     shippingRate,
     tip,
   };
+}
+
+/** The codes of a request (`discountCodes`, and the single `discountCode`), or null when one is malformed or there are too many. */
+export function parseCodes(many: unknown, one: unknown): string[] | null {
+  if (many != null && !Array.isArray(many)) return null;
+  const given = [...((many as unknown[] | null | undefined) ?? []), one].filter((v) => v != null && v !== "");
+  if (given.length > MAX_CODES + 1) return null;
+  const codes = [...new Set(given.map(normalizeCode))];
+  return codes.length <= MAX_CODES && codes.every((c) => CODE_RE.test(c)) ? codes : null;
 }
 
 /**
@@ -219,36 +240,53 @@ export function unitPriceOf(p: Product | undefined, l: { slug: string; amount?: 
 }
 
 /**
- * The discounts these lines get (core/discounts.ts). Shared by checkout and
- * the cart/checkout preview, so the buyer sees exactly what the order gets.
- * `lineCents` is each priced line's gross, for per-line VAT extraction.
+ * The price breaks (core/priceRules.ts) and discounts (core/discounts.ts) these
+ * lines get. Shared by checkout and the cart/checkout preview, so the buyer sees
+ * exactly what the order gets. `subtotalCents` is at normal prices; `breakCents`
+ * comes off it first, then `discountCents`. `lineCents` is each priced line's
+ * gross at normal prices, for per-line VAT extraction: the breaks reach VAT through the order's discount total. `shippingCentsFor` is what free shipping
+ * would save on goods of this value (null: not known yet). `customerId` is a
+ * signed-in customer with a verified email: only they get segment prices.
  */
 export async function pickDiscounts(
   db: import("@cloudflare/workers-types").D1Database,
   products: Product[],
-  lines: Array<{ slug: string; quantity: number; amount?: number }>,
-  code: string | null,
+  lines: Array<{ slug: string; quantity: number; amount?: number; plan?: number }>,
+  codes: string[],
   emailIdx: string | null,
-): Promise<{ applied: Applied[]; codeError: string | null; subtotalCents: number; discountCents: number; freeShipping: boolean; lineCents: number[] }> {
+  shippingCentsFor: (goodsCents: number) => number | null = () => null,
+  customerId: string | null = null,
+): Promise<{ applied: Applied[]; waiting: string[]; codeErrors: CodeError[]; subtotalCents: number; discountCents: number; breaks: Break[]; breakCents: number; lineBreaks: Record<string, number>; freeShipping: boolean; lineCents: number[] }> {
   const bySlug = new Map(products.map((p) => [p.slug, p]));
   const priced = lines.flatMap((l) => {
     const price = unitPriceOf(bySlug.get(splitKey(l.slug).slug), l);
-    return price ? [{ slug: l.slug, quantity: l.quantity, unitPriceCents: price.cents, chosen: price.chosen }] : [];
+    return price ? [{ slug: l.slug, quantity: l.quantity, unitPriceCents: price.cents, chosen: price.chosen, plan: l.plan != null }] : [];
   });
   const subtotalCents = priced.reduce((n, l) => n + l.unitPriceCents * l.quantity, 0);
-  const lineCents = priced.map((l) => l.unitPriceCents * l.quantity);
-  const live = await loadLiveDiscounts(db);
-  if (!live.length) return { applied: [], codeError: code ? "This code isn’t valid." : null, subtotalCents, discountCents: 0, freeShipping: false, lineCents };
-  // A price the buyer named is not discounted again: those lines neither count towards a discount nor receive one.
+  // A gift card is money, not goods: no VAT when it is sold (it is due when the card is spent), and no discount.
+  const isGift = (slug: string) => !!bySlug.get(splitKey(slug).slug)?.giftCard;
+  const lineCents = priced.map((l) => (isGift(l.slug) ? 0 : l.unitPriceCents * l.quantity));
+  const [live, rules] = await Promise.all([loadLiveDiscounts(db), loadPriceRules(db)]);
+  if (!live.length && !rules.length) {
+    const codeErrors = codes.map((code) => ({ code, message: "This code isn’t valid." }));
+    return { applied: [], waiting: [], codeErrors, subtotalCents, discountCents: 0, breaks: [], breakCents: 0, lineBreaks: {}, freeShipping: false, lineCents };
+  }
+  // A price the buyer named is not lowered again: those lines neither count towards a discount nor receive one.
   // Free shipping still applies to the order.
-  const [usage, cart] = await Promise.all([
+  const eligible = priced.filter((l) => !l.chosen && !isGift(l.slug));
+  const [usage, cart, segments] = await Promise.all([
     loadUsage(db, live.map((d) => d.id), emailIdx),
-    cartLines(db, priced.filter((l) => !l.chosen), products, live),
+    cartLines(db, eligible, products, [...live, ...rules]),
+    customerSegments(db, customerId, rules),
   ]);
-  const r = chooseDiscounts(live, code, cart, Date.now(), usage);
-  const applied = [r.amount, r.shipping].filter((x): x is Applied => !!x);
-  const discountCents = Math.min(subtotalCents, r.amount?.amountCents ?? 0);
-  return { applied, codeError: r.codeError, subtotalCents, discountCents, freeShipping: !!r.shipping, lineCents };
+  // A subscription line keeps its normal price: its renewals are priced without the buyer.
+  const onPlan = new Set(eligible.filter((l) => l.plan).map((l) => l.slug));
+  const breaks = applyPriceRules(cart.filter((l) => !onPlan.has(l.key)), rules, segments);
+  const soldAt = new Map(breaks.lines.map((l) => [l.key, l]));
+  const forDiscounts = cart.map((l) => soldAt.get(l.key) ?? l).filter((l) => !breaks.noDiscount.has(l.key));
+  const r = chooseDiscounts(live, codes, forDiscounts, Date.now(), usage, shippingCentsFor(subtotalCents - breaks.breakCents));
+  const discountCents = Math.min(subtotalCents - breaks.breakCents, r.applied.reduce((n, a) => n + a.amountCents, 0));
+  return { applied: r.applied, waiting: r.waiting, codeErrors: r.errors, subtotalCents, discountCents, breaks: breaks.breaks, breakCents: breaks.breakCents, lineBreaks: breaks.lineBreaks, freeShipping: r.applied.some((a) => a.freeShipping), lineCents };
 }
 
 /**
@@ -419,23 +457,27 @@ export async function placeOrder(input: {
   const ipKey = ip ? `order:ip:${(await sealKeys.indexer(`ip:${ip}`)).slice(0, 32)}` : null;
   const ipLimit = input.ipLimitPerHour ?? LIMITS.maxOrdersPerIpPerHour;
 
+  // Shipping weights count the products' weight; an unweighed product is 0 g.
+  // Digital products weigh nothing; a digital-only order has no shipping at all.
+  const weightG = parsed.lines.reduce((n, l) => { const p = products.get(splitKey(l.slug).slug); return n + l.quantity * (p?.kind === "digital" ? 0 : p?.weightG ?? p?.bundle?.weightG ?? 0); }, 0);
+  const [zones, taxRates, taxSettings] = await Promise.all([loadZones(db), loadTaxRates(db), loadSettings(db)]);
+
   // Discounts: computed here from the products table, never sent by the browser.
   const emailIdx = await sealKeys.indexer(parsed.buyerEmail);
-  const picked = await pickDiscounts(db, [...products.values()], parsed.lines, parsed.discountCode, emailIdx);
-  if (picked.codeError) return json(400, { error: "invalid", field: "discountCode", message: picked.codeError });
-  // Codes and automatic discounts first, then the subscription saving; never below zero.
-  const discountCents = Math.min(picked.subtotalCents, picked.discountCents + planCents);
+  const picked = await pickDiscounts(db, [...products.values()], parsed.lines, parsed.discountCodes, emailIdx, (goodsCents) =>
+    digitalOnly ? 0 : freeShippingValue(zones, parsed.buyerCountry, goodsCents - planCents, weightG, parsed.shippingRate, planLines.length > 0),
+    input.customer?.verified ? input.customer.id : null);
+  const refused = picked.codeErrors[0];
+  if (refused) return json(400, { error: "invalid", field: "discountCode", code: refused.code, message: refused.message });
+  // Price breaks, then codes and automatic discounts, then the subscription saving; never below zero.
+  const discountCents = Math.min(picked.subtotalCents, picked.breakCents + picked.discountCents + planCents);
 
   // Tip: priced here from the goods after discounts, never taken as a total from the browser.
-  const [zones, taxRates, taxSettings] = await Promise.all([loadZones(db), loadTaxRates(db), loadSettings(db)]);
   const tips = tipSettings(taxSettings);
   const tip = priceTip(tips, picked.subtotalCents - discountCents, parsed.tip);
   if (!tip.ok) return json(400, { error: "invalid", field: "tip", message: tip.error });
 
   // Shipping: the zone for the country, and the rate picked (or the cheapest).
-  // Weight brackets count the products' weight; an unweighed product is 0 g.
-  // Digital products weigh nothing; a digital-only order has no shipping at all.
-  const weightG = parsed.lines.reduce((n, l) => { const p = products.get(splitKey(l.slug).slug); return n + l.quantity * (p?.kind === "digital" ? 0 : p?.weightG ?? 0); }, 0);
   let rate: QuoteRate | null = null;
   if (!digitalOnly) {
     const quote = quoteShipping(zones, parsed.buyerCountry, picked.subtotalCents - discountCents, picked.freeShipping, weightG);
@@ -467,6 +509,30 @@ export async function placeOrder(input: {
   const mode = taxMode(taxSettings);
   const vat: OrderVat = orderVatForCountry(taxRates, mode, parsed.buyerCountry, picked.lineCents, discountCents, rate?.priceCents ?? 0);
 
+  // Store credit, when the buyer ticked it. Refused rather than ignored when it can't be used: they were shown a
+  // smaller amount to pay. The server decides how much (core/ledger.ts); the browser sends no figure.
+  const tenderAccounts: string[] = [];
+  // Gift cards on sale: only while the shop sells them, and paid in bitcoin only (a balance never buys a new card).
+  const giftLines = parsed.lines.filter((l) => products.get(splitKey(l.slug).slug)!.giftCard);
+  if (giftLines.length) {
+    const bad = giftLines.find((l) => {
+      const p = products.get(splitKey(l.slug).slug)!;
+      return !giftCardsOn(taxSettings) || l.plan != null || p.pwyw || p.priceUnit === "btc";
+    });
+    if (bad) return json(400, { error: "invalid", field: "lines.slug", slug: bad.slug });
+    if (parsed.useCredit || parsed.giftCode) return json(400, { error: "invalid", field: "balance", message: "Gift cards are paid in Bitcoin: store credit and gift cards can’t be used on an order that buys one." });
+  }
+  // A wrong, spent or disabled code all get the same answer (lib/giftcards.ts). The card is spent before store credit.
+  if (parsed.giftCode) {
+    const card = await redeemableGiftCard(db, input.env.PII_INDEX_KEY, ip, parsed.giftCode);
+    if (!card.ok) return card.reason === "rate" ? json(429, { error: "gift_card_rate_limited" }) : json(400, { error: "invalid", field: "giftCard" });
+    tenderAccounts.push(card.account);
+  }
+  if (parsed.useCredit) {
+    if (!creditOn(taxSettings) || !input.customer?.verified) return json(409, { error: "balance_changed" });
+    tenderAccounts.push(creditAccount(input.customer.id));
+  }
+
   const receiptToken = createReceiptToken();
   const receiptSha256 = await sha256Hex(receiptToken);
   // Claim the IP slot in the same statement that checks the cap. A count
@@ -485,6 +551,8 @@ export async function placeOrder(input: {
     receiptSha256,
     receiptExpiresAt: receiptExpiresAt(),
     lines: parsed.lines,
+    // A backordered line must be one the buyer saw as such, with that ship date.
+    seenBackorders: Object.fromEntries(parsed.lines.flatMap((l) => (l.backorder ? [[l.slug, l.backorder]] : []))),
     buyerName: parsed.buyerName,
     buyerEmail: parsed.buyerEmail,
     buyerCountry: parsed.buyerCountry,
@@ -503,10 +571,11 @@ export async function placeOrder(input: {
     // raced by concurrent checkouts from many IPs.
     maxOpenOrders: LIMITS.maxOpenOrdersPerEmail,
     discounts: picked.applied.map((a) => ({
-      id: a.discount.id, amountCents: a.amountCents, freeShipping: a.freeShipping, title: a.discount.title,
+      id: a.discount.id, amountCents: a.amountCents, freeShipping: a.freeShipping, title: a.discount.title, code: a.discount.code,
       usageLimit: a.discount.usageLimit, oncePerCustomer: a.discount.oncePerCustomer,
     })),
-    extraDiscounts: planCents > 0 ? [{ title: "Subscribe and save", amountCents: planCents }] : [],
+    lineBreaks: picked.lineBreaks,
+    extraDiscounts: [...picked.breaks, ...(planCents > 0 ? [{ title: "Subscribe and save", amountCents: planCents }] : [])],
     emailIdx,
     shipping: rate ? { name: rate.name, quoteCents: rate.priceCents, kind: rate.kind, rateId: rate.id } : null,
     locker: parsed.buyerLocker,
@@ -514,6 +583,7 @@ export async function placeOrder(input: {
     vat,
     vatMode: vat.rateBps > 0 && mode !== 'off' ? mode : null,
     tip: tip.cents > 0 ? { cents: tip.cents, maxPct: tips.maxPercent } : null,
+    tender: tenderAccounts.length ? { accounts: tenderAccounts, extraDueCents: (rate?.priceCents ?? 0) + (mode === 'exclusive' ? vat.vatCents : 0) } : null,
   });
   try {
     for (let attempt = 1; ; attempt++) {
@@ -526,11 +596,19 @@ export async function placeOrder(input: {
     }
   } catch (error) {
     if (ipSlot != null) await db.prepare("DELETE FROM cms_login_attempts WHERE rowid = ?1").bind(ipSlot).run();
+    if (error instanceof StockError && error.code === "backorder") {
+      // The page is out of date: say what is true now, so it can show it and the buyer can send again.
+      const row = await db.prepare("SELECT qty, backorder_date FROM stock WHERE slug = ?1").bind(error.slug ?? "").first<{ qty: number; backorder_date: string | null }>();
+      return json(409, { error: "backorder_changed", slug: error.slug, stock: row?.qty ?? 0, backorder: row?.backorder_date ?? null });
+    }
     if (error instanceof StockError && error.code === "unavailable") {
       return json(409, { error: "out_of_stock", slug: error.slug ?? parsed.lines[0]?.slug });
     }
     if (error instanceof StockError && error.code === "invalid") {
       return json(400, { error: "invalid" });
+    }
+    if (error instanceof StockError && error.code === "balance") {
+      return json(409, { error: "balance_changed" });
     }
     if (error instanceof StockError && error.code === "discount") {
       return json(409, { error: "discount_unavailable" });
@@ -577,6 +655,8 @@ export async function placeOrder(input: {
   // One call, after the reservation exists. Failure leaves the order reserved;
   // the buyer then sees the manual-invoice page. See lib/autoInvoice.ts.
   // The IP slot was already claimed above; a failed reserve deletes it.
+  // An order a balance may cover in full is paid inside the next call: announce it first, so order.created comes before order.paid.
+  if (reserved.tenderCents > 0) await emitWebhook({ DB: db }, 'order.created', reserved.id, { ctx: input.ctx });
   let checkoutUrl: string | undefined;
   if (input.autoInvoice !== false) {
     checkoutUrl = await issueCheckoutInvoice({
@@ -612,13 +692,18 @@ export async function placeOrder(input: {
     await db.prepare("INSERT INTO cms_order_meta (order_id, source, updated_at, preorder_note) VALUES (?1, 'web', ?2, ?3) ON CONFLICT(order_id) DO UPDATE SET preorder_note = excluded.preorder_note")
       .bind(reserved.id, Date.now(), preorder.slice(0, 300)).run();
   }
-  await emitWebhook({ DB: db }, 'order.created', reserved.id, { ctx: input.ctx });
+  if (!reserved.tenderCents) await emitWebhook({ DB: db }, 'order.created', reserved.id, { ctx: input.ctx });
+  // Covered in full: there is no invoice to send the buyer to, so they go to their order page, which says it is paid.
+  if (!checkoutUrl && reserved.tenderCents > 0 && (await getOrder(db, reserved.id))?.status !== 'reserved') {
+    checkoutUrl = await orderLink(input.env as unknown as Env, reserved.id);
+  }
   const itemCount = reserved.lines.reduce((sum, line) => sum + line.quantity, 0);
   // Cloudflare cancels a bare fire-and-forget fetch once the response returns.
   // waitUntil keeps it alive; without ctx we await with a short timeout instead.
+  const backorder = !!(await db.prepare("SELECT 1 FROM order_lines WHERE order_id = ?1 AND backorder_qty > 0 LIMIT 1").bind(reserved.id).first());
   await notifyOwner(
     input.env,
-    orderReservedNotice({ id: reserved.id, totalCents: reserved.totalCents, itemCount }),
+    orderReservedNotice({ id: reserved.id, totalCents: reserved.totalCents, itemCount, backorder }),
     { ctx: input.ctx, fetchImpl: input.fetchImpl },
   );
 

@@ -7,7 +7,9 @@ import { policyLinks } from './core/content';
 import type { AppEnv, Env, OrderView } from './types';
 import { loadCustomer, loadFlash, sameOrigin } from './lib/auth';
 import { sendCampaignBatch } from './lib/newsletter';
+import { refreshChanges } from './lib/orderEdits';
 import { retryAutoInvoices, releaseInvoicesPastGrace } from './lib/autoInvoice';
+import { fillBackorders } from './lib/backorders';
 import { ORDER_SELECT, refreshFromBtcpay } from './lib/orders';
 import { loadSettings } from './lib/settings';
 import { refreshTracking } from './lib/tracking';
@@ -34,6 +36,7 @@ import { withSecrets } from './lib/secrets';
 import { STORE_CSS_URL, stylesheet } from './views/assets';
 import { sendOrderEmails } from './lib/orderEmails';
 import { runSubscriptions } from './lib/subscriptions';
+import { issuePendingGiftCards } from './lib/giftcards';
 import { click, resendWebhook, runAutomations } from './lib/email';
 import { sendReviewRequests } from './lib/reviews';
 import { deliverDueWebhooks } from './lib/webhooks';
@@ -41,6 +44,9 @@ import { findRedirect } from './core/redirects';
 import { storefrontLock } from './lib/storefrontLock';
 import { storeSuspended, suspendedStore } from './lib/managed';
 import ucp, { isUcpCall } from './routes/ucp';
+import productFeed, { isFeedCall } from './routes/productFeed';
+import adminApi from './routes/adminApi';
+import { API_BASE } from './lib/apiTokens';
 import { htmlCache } from './lib/htmlCache';
 import { shopLanguages, t, withLang, type Lang } from './i18n/index.ts';
 import { alternates, listedInLanguages, localizable, localizeAbsolute, localizeHref, prefixFor, splitLangPath, switcherHtml } from './i18n/routing.ts';
@@ -104,8 +110,8 @@ app.use('*', async (c, next) => {
 // Storefront language (i18n/, docs/i18n.md). The fetch handler below took any /<code>/ prefix off the URL before
 // routing, so every route keeps its plain path; here the prefix is checked against the shop's languages, t() and the
 // formatters get the page language for the rest of the request, and a page in another language than the default is
-// rewritten (links, canonical, hreflang, switcher). The admin, API, webhooks, media and the agent catalog stay out of it.
-const BACK_OFFICE = /^\/(?:admin|api|health|ucp|\.well-known|email|media|download|css|speculationrules\.json)(?:\/|$)/;
+// rewritten (links, canonical, hreflang, switcher). The admin, API, webhooks, media, the agent catalog and the product feed stay out of it.
+const BACK_OFFICE = /^\/(?:admin|api|health|ucp|\.well-known|email|media|download|css|speculationrules\.json|product-feed\.xml)(?:\/|$)/;
 app.use('*', async (c, next) => {
   const asked = prefixedLang.get(c.req.raw) ?? null;
   const path = c.req.path;
@@ -177,8 +183,8 @@ app.use('*', async (c, next) => {
   const preview = previewOf(c.req.raw);
   c.set('themeEditor', !!preview);
   if (preview) c.set('theme', preview.theme);
-  else if (!(/^\/(admin|api|health)(\/|$)/.test(c.req.path) || isUcpCall(c.req.method, c.req.path))) c.set('theme', await loadLiveTheme(c.env.DB, c.var.settings));
-  c.set('policies', preview || !(/^\/(admin|api|health)(\/|$)/.test(c.req.path) || isUcpCall(c.req.method, c.req.path)) ? await policyLinks(c.env.DB) : []);
+  else if (!(/^\/(admin|api|health)(\/|$)/.test(c.req.path) || isUcpCall(c.req.method, c.req.path) || isFeedCall(c.req.method, c.req.path))) c.set('theme', await loadLiveTheme(c.env.DB, c.var.settings));
+  c.set('policies', preview || !(/^\/(admin|api|health)(\/|$)/.test(c.req.path) || isUcpCall(c.req.method, c.req.path) || isFeedCall(c.req.method, c.req.path)) ? await policyLinks(c.env.DB) : []);
   await next();
 });
 
@@ -208,6 +214,12 @@ app.get('/email/:kind{[ca]}/:owner/:id', async (c) => {
 // UCP catalog for AI shopping agents (routes/ucp.ts): server-to-server, read-only, no cookies, so no origin check.
 // It answers 404 while off or password protected and 503 while suspended, itself.
 app.route('/', ucp);
+// The product feed for shopping services (routes/productFeed.ts): public and read-only, closed the same way.
+app.route('/', productFeed);
+
+// The admin API (routes/adminApi.ts, docs/api.md): bearer tokens only, no cookies, so no origin check either. It
+// answers 404 while off, and every request under it ends there.
+app.route(API_BASE, adminApi);
 
 app.use('*', sameOrigin);
 // Online store password (Online store → Preferences). After the webhooks and email links above, which stay open.
@@ -312,6 +324,9 @@ async function scheduled(ev: ScheduledController, env: Env) {
   ).bind(t - 4 * 60_000, t - 3 * 86400_000).all<OrderView>();
   for (const o of await openOrders(open)) await refreshFromBtcpay(env, s, o, 0);
 
+  // Invoices for the difference of a changed paid order (lib/orderEdits.ts), the same way.
+  await refreshChanges(env, s).catch((e) => console.error('order changes', e instanceof Error ? e.name : 'Error'));
+
   // Checkout invoices that BTCPay refused, then stock whose expiry grace has elapsed.
   await retryAutoInvoices(env, s).catch((e) => console.error('invoice retry', e instanceof Error ? e.name : 'Error'));
   const released = await releaseInvoicesPastGrace(env, t).catch((e) => {
@@ -319,6 +334,9 @@ async function scheduled(ev: ScheduledController, env: Env) {
     return 0;
   });
   if (released > 0) console.log('released stock for expired invoices', released);
+  // Stock freed by cancellations, returns or expiry goes to backorders that wait for it.
+  await fillBackorders(env.DB).catch((e) => console.error('backorders', e instanceof Error ? e.name : 'Error'));
+  await issuePendingGiftCards(env, s).catch((e) => console.error('gift cards', e instanceof Error ? e.name : 'Error'));
   if (!suspended) await runSubscriptions(env, s, t).catch((e) => console.error('subscriptions', e instanceof Error ? e.name : 'Error'));
   await deliverDueWebhooks(env).catch((e) => console.error('webhooks', e instanceof Error ? e.name : 'Error'));
   if (minute % 5 === 0) await sendOrderEmails(env, s, t).catch((e) => console.error('order emails', e instanceof Error ? e.name : 'Error'));

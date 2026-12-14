@@ -11,8 +11,10 @@ import { parseCustom, templateBody, templateSubject, type TemplateKey } from '..
 import { PAYMENT_INFO_URL } from '../core/store';
 import { explorerUrl, txidList } from './txid';
 import type { PickupView } from './pickup';
-import { shopLanguages, t, withLang } from '../i18n/index.ts';
+import { dateLocale, shopLanguages, t, withLang } from '../i18n/index.ts';
+import { formatShipDate } from '../core/backorders';
 import { isLang, type Lang } from '../i18n/languages.ts';
+import { orderDiscounts } from '../core/discounts';
 
 /*
  * Languages (docs/i18n.md):
@@ -50,6 +52,8 @@ export interface Mail {
   html: string;
   text: string;
   headers?: Record<string, string>;
+  /** Where a reply goes, when not back to the sender. */
+  replyTo?: string;
 }
 
 /** True when emails can actually leave (Resend key set), or this request is local dev. */
@@ -74,7 +78,7 @@ export async function sendMail(env: Env, m: Mail): Promise<{ ok: boolean; error?
     const r = await fetch('https://api.resend.com/emails', {
       method: 'POST',
       headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ from: MAIL.from || env.MAIL_FROM, to: [m.to], subject: m.subject, html: m.html, text: m.text, headers: m.headers }),
+      body: JSON.stringify({ from: MAIL.from || env.MAIL_FROM, to: [m.to], subject: m.subject, html: m.html, text: m.text, headers: m.headers, reply_to: m.replyTo }),
     });
     if (!r.ok) return { ok: false, error: `resend ${r.status}: ${(await r.text()).slice(0, 200)}` };
     return { ok: true };
@@ -128,19 +132,29 @@ const rateHoldSentence = () => {
   return n === 1 ? t('The BTC amount in that invoice is fixed for 1 hour.') : t('The BTC amount in that invoice is fixed for {n} hours.', { n });
 };
 
+/** The backordered lines in words, for the plain-text part of an order email. */
+function backorderText(status: string, lines: OrderLine[]): string {
+  if (status === 'shipped') return '';
+  return lines.filter((l) => l.backorder_qty && l.backorder_date)
+    .map((l) => `\n${l.name}: ${t('On backorder: {n}, ships by {date}', { n: l.backorder_qty!, date: formatShipDate(l.backorder_date!, dateLocale()) })}`).join('');
+}
+
 function itemsTable(o: OrderView, lines: OrderLine[]) {
   const row = (label: string, value: string) => `<tr><td style="padding-top:10px;color:#71717a">${label}</td><td align="right" style="padding-top:10px">${value}</td></tr>`;
   const rows = lines
-    .map((l) => `<tr><td style="padding:6px 0">${esc(l.name)} × ${l.quantity}${l.chosen_amount != null ? `<br><span style="color:#71717a">${th('Your price: {price} each', { price: esc(chosenAmountText(l) ?? '') })}</span>` : ''}</td><td align="right">${money(l.line_cents)}</td></tr>`)
+    .map((l) => `<tr><td style="padding:6px 0">${esc(l.name)} × ${l.quantity}${l.backorder_qty && l.backorder_date && o.status !== 'shipped' ? `<br><span style="color:#71717a">${th('On backorder: {n}, ships by {date}', { n: String(l.backorder_qty), date: esc(formatShipDate(l.backorder_date, dateLocale())) })}</span>` : ''}${l.chosen_amount != null ? `<br><span style="color:#71717a">${th('Your price: {price} each', { price: esc(chosenAmountText(l) ?? '') })}</span>` : ''}</td><td align="right">${money(l.line_cents)}</td></tr>`)
     .join('');
-  const disc = o.discount_cents ? row(`${esc(t('Discount'))}${o.discount_title ? ` (${esc(o.discount_title)})` : ''}`, `−${money(o.discount_cents)}`) : '';
+  const disc = orderDiscounts(o).map((d) => row(`${esc(t('Discount'))}${d.title ? ` (${esc(d.title)})` : ''}`, d.freeShipping ? esc(t('Free shipping')) : `−${money(d.amountCents)}`)).join('');
   const tip = o.tip_cents ? row(esc(t('Tip')), money(o.tip_cents)) : '';
   const ship = o.shipping_cents != null ? row(esc(t('Shipping')), money(o.shipping_cents)) : '';
   const vat = o.vat_rate_bps
     ? row(th(o.vat_mode === 'exclusive' ? 'VAT ({rate}), added at checkout' : 'Includes {rate} VAT', { rate: esc(formatRate(o.vat_rate_bps)) }), money(o.vat_cents ?? 0))
     : '';
+  // Part or all of it paid from a balance: the whole amount, what the balance paid and what is left in Bitcoin.
+  const whole = o.tender_cents ? bitcoinPart(o) + o.tender_cents : o.total_cents + (o.shipping_cents ?? 0);
+  const paidFrom = o.tender_cents ? `${row(esc(t('Balance applied')), `−${money(o.tender_cents)}`)}${row(esc(t('To pay in Bitcoin')), money(bitcoinPart(o)))}` : '';
   return `<table width="100%" style="font-size:14px;border-collapse:collapse">${rows}${disc}${tip}${ship}${vat}
-<tr><td style="font-weight:700;padding-top:6px">${esc(t('Total'))}</td><td align="right" style="font-weight:700;padding-top:6px">${money(o.total_cents + (o.shipping_cents ?? 0))}</td></tr></table>${o.preorder_note ? `<p style="margin:12px 0 0;font-size:14px"><b>${esc(t('Pre-order:'))}</b> ${th('{note}. We ship when it is ready.', { note: esc(o.preorder_note) })}</p>` : ''}`;
+<tr><td style="font-weight:700;padding-top:6px">${esc(t('Total'))}</td><td align="right" style="font-weight:700;padding-top:6px">${money(whole)}</td></tr>${paidFrom}</table>${o.preorder_note ? `<p style="margin:12px 0 0;font-size:14px"><b>${esc(t('Pre-order:'))}</b> ${th('{note}. We ship when it is ready.', { note: esc(o.preorder_note) })}</p>` : ''}`;
 }
 
 export function verifyEmail(s: Settings, href: string): Omit<Mail, 'to'> {
@@ -211,7 +225,9 @@ export const staffResetEmail = english(function staffResetEmail(s: Settings, hre
   };
 });
 
-const total = (o: OrderView) => money(o.total_cents + (o.shipping_cents ?? 0));
+/** The Bitcoin part of an order a balance paid towards: what was invoiced, or what is left before an invoice exists. */
+const bitcoinPart = (o: OrderView) => o.invoice_total_cents ?? Math.max(0, o.total_cents + (o.shipping_cents ?? 0) - (o.tender_cents ?? 0));
+const total = (o: OrderView) => money(o.tender_cents ? bitcoinPart(o) : o.total_cents + (o.shipping_cents ?? 0));
 
 export const invoiceEmail = inOrderLang(function invoiceEmail(s: Settings, o: OrderView, lines: OrderLine[], checkout: string, statusLink: string): Omit<Mail, 'to'> {
   const n = paymentPolicy.confirmationsBeforeShipment;
@@ -223,7 +239,7 @@ export const invoiceEmail = inOrderLang(function invoiceEmail(s: Settings, o: Or
       `${itemsTable(o, lines)}
 <div style="margin-top:16px">${tp.html}</div>${btn(checkout, t('Pay with Bitcoin'))}
 <p style="color:#71717a;font-size:13px">${th('We ship after {n} on-chain confirmations.', { n: String(n) })} ${PAYMENT_INFO_URL ? `${th('Read {link}.', { link: link(PAYMENT_INFO_URL, t('how paying with Bitcoin works')) })} ` : ''}${th('Order status: {link}', { link: link(statusLink, o.id) })}</p>`),
-    text: `${tp.custom ? `${tp.text}\n\n` : ''}${t('Order {order}: {total} incl. shipping.', { order: o.id, total: total(o) })}\n${t('Pay (on-chain Bitcoin): {link}', { link: checkout })}\n${tp.custom ? '' : `${hold}\n`}${t('We ship after {n} confirmations.', { n })}\n${t('Status: {link}', { link: statusLink })}`,
+    text: `${tp.custom ? `${tp.text}\n\n` : ''}${t('Order {order}: {total} incl. shipping.', { order: o.id, total: total(o) })}\n${t('Pay (on-chain Bitcoin): {link}', { link: checkout })}\n${tp.custom ? '' : `${hold}\n`}${t('We ship after {n} confirmations.', { n })}\n${t('Status: {link}', { link: statusLink })}${backorderText(o.status, lines)}`,
   };
 });
 
@@ -233,7 +249,54 @@ export const orderReceivedEmail = inOrderLang(function orderReceivedEmail(s: Set
   return {
     subject: tp.subject,
     html: shell(s, t('We received your order'), `${tp.html}${itemsTable(o, lines)}${btn(href, t('View order status'))}`),
-    text: `${tp.custom ? `${tp.text}\n\n` : ''}${t('We received order {order} and reserved your items. We’ll email the Bitcoin invoice shortly.', { order: o.id })}\n${t('Status: {link}', { link: href })}`,
+    text: `${tp.custom ? `${tp.text}\n\n` : ''}${t('We received order {order} and reserved your items. We’ll email the Bitcoin invoice shortly.', { order: o.id })}\n${t('Status: {link}', { link: href })}${backorderText(o.status, lines)}`,
+  };
+});
+
+/** A replacement that costs nothing more (lib/exchanges.ts). A dearer one gets the invoice email instead. */
+export const exchangeEmail = inOrderLang(function exchangeEmail(s: Settings, o: OrderView, lines: OrderLine[], original: string, refund: string, href: string): Omit<Mail, 'to'> {
+  const intro = t('We’re sending you a replacement for items from order {order}. It is order {id} and there is nothing to pay.', { order: original, id: o.id });
+  const back = t('If you haven’t sent the returned items back yet, please do so now.');
+  const diff = refund ? t('The replacement costs less. The shop refunds the difference of {amount} to you separately.', { amount: refund }) : '';
+  return {
+    subject: t('Your exchange for order {order}', { order: original }),
+    html: shell(s, t('Your exchange is confirmed'), `<p>${esc(intro)}</p>${diff ? `<p>${esc(diff)}</p>` : ''}<p>${esc(back)}</p>${itemsTable(o, lines)}${btn(href, t('View order status'))}`),
+    text: `${intro}\n${diff ? `${diff}\n` : ''}${back}\n${t('Status: {link}', { link: href })}`,
+  };
+});
+
+type ChangedLine = { name: string; quantity: number };
+const changedList = (lines: ChangedLine[]) => ({
+  html: `<p><b>${esc(t('Your order after the change:'))}</b></p><ul>${lines.map((l) => `<li>${esc(l.name)} × ${l.quantity}</li>`).join('')}</ul>`,
+  text: `${t('Your order after the change:')}\n${lines.map((l) => `- ${l.name} × ${l.quantity}`).join('\n')}`,
+});
+
+/** The shop changed a paid order and the new items cost more: the invoice for the difference (lib/orderEdits.ts). */
+export const orderChangeInvoiceEmail = inOrderLang(function orderChangeInvoiceEmail(s: Settings, o: OrderView, lines: ChangedLine[], due: string, total: string, pay: string, href: string): Omit<Mail, 'to'> {
+  const intro = t('The shop changed order {order}. Please pay the difference of {amount} in on-chain Bitcoin. Your order ships once it is paid.', { order: o.id, amount: due });
+  const not = t('If you did not ask for this change, do not pay, and write to {email}.', { email: s.contact_email });
+  const list = changedList(lines);
+  const worth = t('New order total: {amount}', { amount: total });
+  return {
+    subject: t('A change to your order {order}', { order: o.id }),
+    html: shell(s, t('Your order was changed'), `<p>${esc(intro)}</p>${list.html}<p>${esc(worth)}</p>${btn(pay, t('Pay the difference'))}<p>${link(href, t('View order status'))}</p><p style="color:#71717a;font-size:13px">${esc(rateHoldSentence())} ${esc(not)}</p>`),
+    text: `${intro}\n\n${list.text}\n${worth}\n\n${pay}\n${rateHoldSentence()}\n${not}\n${t('Status: {link}', { link: href })}`,
+  };
+});
+
+/** A change to a paid order applied: after its difference was paid, or with nothing to pay (`owed`: left to refund). */
+export const orderChangedEmail = inOrderLang(function orderChangedEmail(s: Settings, o: OrderView, lines: ChangedLine[], total: string, paid: string, owed: string, href: string): Omit<Mail, 'to'> {
+  const said = [
+    t('Order {order} was changed.', { order: o.id }),
+    paid ? t('We received your payment of {amount} for the change.', { amount: paid }) : '',
+    owed ? t('The shop owes you {amount} and will refund it to you separately.', { amount: owed }) : '',
+  ].filter(Boolean);
+  const list = changedList(lines);
+  const worth = t('New order total: {amount}', { amount: total });
+  return {
+    subject: t('Your order {order} was changed', { order: o.id }),
+    html: shell(s, t('Your order was changed'), `${said.map((x) => `<p>${esc(x)}</p>`).join('')}${list.html}<p>${esc(worth)}</p>${btn(href, t('View order status'))}`),
+    text: `${said.join('\n')}\n\n${list.text}\n${worth}\n\n${t('Status: {link}', { link: href })}`,
   };
 });
 
@@ -306,6 +369,34 @@ export const refundEmail = inOrderLang(function refundEmail(s: Settings, o: Orde
   };
 });
 
+/** A refund that went to the buyer's store credit instead of bitcoin (lib/refunds.ts). */
+export const creditRefundEmail = inOrderLang(function creditRefundEmail(s: Settings, o: OrderView, amount: string, link: string): Omit<Mail, 'to'> {
+  const line = t('We refunded {amount} of order {order} to your store credit. You can use it at checkout when you are signed in.', { amount, order: o.id });
+  return {
+    subject: t('Store credit added'),
+    html: shell(s, t('Store credit added'), `<p>${esc(line)}</p>${btn(link, t('View your store credit'))}`),
+    text: `${line}\n${link}`,
+  };
+});
+
+/** The codes of the gift cards a paid order bought (lib/giftcards.ts). The only time they are ever written out. */
+export const giftCardEmail = inOrderLang(function giftCardEmail(s: Settings, o: OrderView, cards: { code: string; amount: string }[], shop: string): Omit<Mail, 'to'> {
+  const how = t('Enter the code at checkout to pay with it. What you don’t use stays on the card.');
+  const keep = t('Keep this email safe: anyone with the code can spend it.');
+  const box = cards.map((c) => `<div style="border:1px solid #eee;border-radius:8px;padding:12px 14px;margin:0 0 12px"><b>${esc(c.amount)}</b><div style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:18px;margin-top:6px;word-break:break-all">${esc(c.code)}</div></div>`).join('');
+  return {
+    subject: t('Your {store} gift card', { store: s.store_name }),
+    html: shell(s, t('Your gift card'), `${box}<p>${esc(how)}</p>${btn(shop, t('Browse the shop'))}<p style="color:#71717a;font-size:13px">${esc(keep)}</p>`),
+    text: `${cards.map((c) => `${c.amount}: ${c.code}`).join('\n')}\n\n${how}\n${keep}\n${shop}\n${t('Order {order} is paid.', { order: o.id })}`,
+  };
+});
+
+/** A refund that went back onto the gift card that paid (lib/refunds.ts). */
+export const cardRefundEmail = inOrderLang(function cardRefundEmail(s: Settings, o: OrderView, amount: string, last4: string): Omit<Mail, 'to'> {
+  const line = t('We refunded {amount} of order {order} to your gift card ending {last4}. The same code works again.', { amount, order: o.id, last4 });
+  return { subject: t('Gift card refunded'), html: shell(s, t('Gift card refunded'), `<p>${esc(line)}</p>`), text: line };
+});
+
 /**
  * A paid pickup order's collection details (lib/pickup.ts pickupFor, revealed only once paid): where, how, and the
  * code to give at pickup. Nothing here is ever put in an email sent before the payment. In the language of the email it is part of.
@@ -324,7 +415,7 @@ export const orderPaidEmail = inOrderLang(function orderPaidEmail(s: Settings, o
   const tp = tpl(s, 'paid', vOrder(s, o));
   const d = digital?.items.length ? digitalParts(digital) : null;
   const pk = pickup?.revealed ? pickupParts(pickup) : null;
-  const next = digitalOnly ? t('Your downloads are ready.') : pk ? t('Collect it with your pickup code once we tell you it is ready.') : d ? t('Your downloads are ready. We’ll email tracking when the rest ships.') : t('We’ll email tracking when it ships.');
+  const next = lines.length && lines.every((l) => l.giftCard) ? t('Your gift card code comes in a separate email.') : digitalOnly ? t('Your downloads are ready.') : pk ? t('Collect it with your pickup code once we tell you it is ready.') : d ? t('Your downloads are ready. We’ll email tracking when the rest ships.') : t('We’ll email tracking when it ships.');
   // Only with an explorer link set by the owner (Settings → Payments); without one the email says nothing about the transaction.
   const tx = txidList(o.payment_txids).map((id) => ({ id, url: explorerUrl(s.txid_explorer, id) })).filter((x) => x.url);
   const txLabel = tx.length > 1 ? t('Transactions') : t('Transaction');
@@ -333,7 +424,7 @@ export const orderPaidEmail = inOrderLang(function orderPaidEmail(s: Settings, o
   return {
     subject: tp.subject,
     html: shell(s, t('Thank you — your payment is confirmed'), `${tp.html}${pk ? pk.html : ''}${d ? d.html : ''}${itemsTable(o, lines)}${txHtml}${btn(href, t('View order status'))}`),
-    text: `${tp.custom ? `${tp.text}\n\n` : ''}${t('Order {order} is paid.', { order: o.id })} ${next}${pk ? `\n\n${pk.text}` : ''}${d ? `\n\n${d.text}` : ''}${txText}\n${t('Status: {link}', { link: href })}`,
+    text: `${tp.custom ? `${tp.text}\n\n` : ''}${t('Order {order} is paid.', { order: o.id })} ${next}${pk ? `\n\n${pk.text}` : ''}${d ? `\n\n${d.text}` : ''}${txText}\n${t('Status: {link}', { link: href })}${backorderText(o.status, lines)}`,
   };
 });
 
@@ -428,6 +519,18 @@ export const orderShippedEmail = inOrderLang(function orderShippedEmail(s: Setti
     html: shell(s, part ? t('Part of your order is on its way') : t('Your order is on its way'),
       `${tp.html}${tUrl ? `<p>${link(tUrl, t('Track with {carrier}', { carrier }))}</p>` : ''}${btn(href, t('View order status'))}`),
     text: `${tp.custom ? `${tp.text}\n\n` : ''}${part ? t('Part of order {order} shipped with {carrier}.', { order: o.id, carrier }) : t('Order {order} shipped with {carrier}.', { order: o.id, carrier })} ${t('Tracking: {number}', { number: o.tracking_number ?? '' })}${tUrl ? `\n${tUrl}` : ''}\n${t('Status: {link}', { link: href })}`,
+  };
+});
+
+/** A shopper's message from the contact form, for the merchant. Staff emails stay English. */
+export const contactFormEmail = english(function contactFormEmail(s: Settings, m: { name: string; email: string; message: string }): Omit<Mail, 'to'> {
+  const from = m.name ? `${m.name} <${m.email}>` : m.email;
+  const note = 'Reply to this email to answer. Bitpify does not keep a copy of this message.';
+  return {
+    subject: `${s.store_name}: new message from the contact form`,
+    html: shell(s, 'New message', `<p><b>From:</b> ${esc(from)}</p><p style="white-space:pre-wrap">${esc(m.message)}</p>`, note),
+    text: `From: ${from}\n\n${m.message}\n\n${note}`,
+    replyTo: m.email,
   };
 });
 

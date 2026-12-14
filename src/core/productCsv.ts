@@ -10,7 +10,7 @@
  *   handle, title, status, description, type, tags, specs, price, sku,
  *   quantity, weight_g, edition_size, position, images,
  *   option1_name, option1_value, option2_name, option2_value, option3_name, option3_value,
- *   seo_title, seo_description, preorder_note, vendor,
+ *   backorder_date, seo_title, seo_description, preorder_note, vendor,
  *   compare_at_price, cost_per_item, barcode, kind
  *
  * `kind` is physical (shipped) or digital (downloads; core/digital.ts). Files
@@ -29,13 +29,21 @@
  * - Without the `option1_name` column, variants are left as they are. With it,
  *   the file defines the product's options and variants; variants missing from
  *   the file are removed (a variant that orders refer to keeps a stock row at 0).
+ * - `backorder_date` (YYYY-MM-DD, per variant row) keeps an item selling once its stock is used up
+ *   (core/backorders.ts); empty turns that off.
  * - `images` takes site paths (/images/x.png) and uploaded photos (media:…)
  *   that exist, separated by `|`. Nothing is ever downloaded from a URL.
+ * - The shop's custom fields for products are columns named `field:<key>` (core/customFields.ts), read from the
+ *   product's first row and checked like the product form; an empty cell clears the field.
+ * - Bundles (core/bundles.ts) are set up on the product page, not in the file. A bundle's `quantity` and `backorder_date`
+ *   are left empty and ignored. A change that would break a bundle (its own or one containing the product) is refused.
  * - Nothing is written unless the whole file is valid: the plan lists every
  *   problem by line first.
  */
+import { canBackorder, fillStatement, isShipDate } from './backorders.ts';
 import { IMAGE_REF_RE, isValidSlug, MAX_OPTIONS, MAX_VARIANTS, PRODUCT_STATUSES, type Product, type ProductOption, type ProductStatus } from './catalog.ts';
 import { newVariantId, parseSpecs, parseTags } from './productFields.ts';
+import { fieldInputValue, fieldStatements, parseFieldValue, type FieldDef } from './customFields.ts';
 import { cleanBarcode } from './pricing.ts';
 import type { ProductKind } from './digital.ts';
 
@@ -45,7 +53,7 @@ type D1PreparedStatement = import('@cloudflare/workers-types').D1PreparedStateme
 export const CSV_COLUMNS = [
   'handle', 'title', 'status', 'description', 'type', 'tags', 'specs', 'price', 'sku', 'quantity', 'weight_g', 'edition_size', 'position', 'images',
   'option1_name', 'option1_value', 'option2_name', 'option2_value', 'option3_name', 'option3_value',
-  'seo_title', 'seo_description', 'preorder_note', 'vendor', 'compare_at_price', 'cost_per_item', 'barcode', 'kind',
+  'backorder_date', 'seo_title', 'seo_description', 'preorder_note', 'vendor', 'compare_at_price', 'cost_per_item', 'barcode', 'kind',
 ] as const;
 export const MAX_CSV_BYTES = 1_000_000;
 export const MAX_CSV_ROWS = 2000;
@@ -93,37 +101,43 @@ const unguard = (s: string) => s.replace(/^'(?=[=+\-@\t\r])/, '');
 
 const money = (cents: number) => (cents / 100).toFixed(2);
 
+export const fieldColumn = (f: Pick<FieldDef, 'key'>) => `field:${f.key}`;
+
 // ── Export ──────────────────────────────────────────────────────────────
 /** `cost: false` leaves the cost column empty, for staff who may not see what products cost. */
-export function exportCsv(products: readonly Product[], stock: Record<string, number>, opts: { cost?: boolean } = {}): string {
+export function exportCsv(products: readonly Product[], stock: Record<string, number>, opts: { cost?: boolean; fields?: readonly FieldDef[]; values?: ReadonlyMap<string, Record<string, string>>; backorder?: Record<string, string> } = {}): string {
   const withCost = opts.cost !== false;
-  const lines = [csvLine(CSV_COLUMNS)];
+  const fields = opts.fields ?? [];
+  const columns: string[] = [...CSV_COLUMNS, ...fields.map(fieldColumn)];
+  const lines = [csvLine(columns)];
   for (const p of products) {
     const head = (extra: Record<string, string | number>): (string | number)[] => {
       const row: Record<string, string | number> = { handle: p.slug, ...extra };
-      return CSV_COLUMNS.map((c) => row[c] ?? '');
+      return columns.map((c) => row[c] ?? '');
     };
+    const values = opts.values?.get(p.slug) ?? {};
     const product = {
+      ...Object.fromEntries(fields.map((f) => [fieldColumn(f), fieldInputValue(f.type, values[f.key])])),
       title: p.name, status: p.status, description: p.description, type: p.productType, tags: p.tags.join(', '),
       specs: p.specs.map((s) => `${s.label}: ${s.value}`).join('\n'), weight_g: p.weightG ?? '', edition_size: p.mintage ?? '',
       position: p.sortKey, images: p.images.join('|'), seo_title: p.seoTitle, seo_description: p.seoDescription, preorder_note: p.preorderNote, vendor: p.vendor, kind: p.kind,
       cost_per_item: !withCost || p.costCents == null ? '' : money(p.costCents),
     };
     if (!p.variants.length) {
-      lines.push(csvLine(head({ ...product, price: money(p.priceCents), compare_at_price: p.compareAtCents == null ? '' : money(p.compareAtCents), barcode: p.barcode, quantity: stock[p.slug] ?? 0 })));
+      lines.push(csvLine(head({ ...product, price: money(p.priceCents), compare_at_price: p.compareAtCents == null ? '' : money(p.compareAtCents), barcode: p.barcode, quantity: p.bundle ? '' : stock[p.slug] ?? 0, backorder_date: p.bundle ? '' : opts.backorder?.[p.slug] ?? '' })));
       continue;
     }
     p.variants.forEach((v, i) => {
       const opt: Record<string, string> = {};
       p.options.forEach((o, k) => { opt[`option${k + 1}_name`] = o.name; opt[`option${k + 1}_value`] = v.options[k] ?? ''; });
-      lines.push(csvLine(head({ ...(i === 0 ? product : {}), price: money(v.priceCents), compare_at_price: v.compareAtCents == null ? '' : money(v.compareAtCents), barcode: v.barcode, sku: v.sku, quantity: stock[v.key] ?? 0, ...opt })));
+      lines.push(csvLine(head({ ...(i === 0 ? product : {}), price: money(v.priceCents), compare_at_price: v.compareAtCents == null ? '' : money(v.compareAtCents), barcode: v.barcode, sku: v.sku, quantity: stock[v.key] ?? 0, backorder_date: opts.backorder?.[v.key] ?? '', ...opt })));
     });
   }
   return lines.join('\r\n') + '\r\n';
 }
 
 // ── Plan ────────────────────────────────────────────────────────────────
-export interface PlannedVariant { id: string | null; options: string[]; priceCents: number; sku: string; qty: number | null; compareAtCents?: number | null; barcode?: string }
+export interface PlannedVariant { id: string | null; options: string[]; priceCents: number; sku: string; qty: number | null; compareAtCents?: number | null; barcode?: string; backorder?: string | null }
 export interface PlannedProduct {
   slug: string;
   isNew: boolean;
@@ -147,6 +161,10 @@ export interface PlannedProduct {
   compareAtCents?: number | null;
   costCents?: number | null;
   barcode?: string;
+  /** Ship date of a product without variants (null turns backorder off); absent column = unchanged. */
+  backorder?: string | null;
+  /** Custom fields to save (null clears); only the field columns present in the file. */
+  fields?: Record<string, string | null>;
   /** Pieces available, for a product without variants; null = leave. */
   qty: number | null;
   /** null = leave options and variants alone. */
@@ -163,7 +181,7 @@ export interface Plan {
   removedVariants: number;
 }
 
-export function planImport(text: string, existing: ReadonlyMap<string, Product>, mediaExists: (ref: string) => boolean): Plan {
+export function planImport(text: string, existing: ReadonlyMap<string, Product>, mediaExists: (ref: string) => boolean, fieldDefs: readonly FieldDef[] = []): Plan {
   const plan: Plan = { products: [], errors: [], warnings: [], created: 0, updated: 0, removedVariants: 0 };
   const err = (line: number, message: string) => { plan.errors.push({ line, message }); };
   if (new TextEncoder().encode(text).length > MAX_CSV_BYTES) { err(1, `The file is larger than ${MAX_CSV_BYTES / 1000} KB. Split it.`); return plan; }
@@ -175,7 +193,7 @@ export function planImport(text: string, existing: ReadonlyMap<string, Product>,
   const col = new Map<string, number>();
   header.forEach((h, i) => { if (h && !col.has(h)) col.set(h, i); });
   if (!col.has('handle')) { err(1, 'The first row must be the column names, including "handle".'); return plan; }
-  const unknown = header.filter((h) => h && ![...CSV_COLUMNS, 'mintage'].includes(h));
+  const unknown = header.filter((h) => h && ![...CSV_COLUMNS, 'mintage', ...fieldDefs.map(fieldColumn)].includes(h));
   if (unknown.length) plan.warnings.push(`Ignored columns: ${[...new Set(unknown)].join(', ')}.`);
   const data = rows.slice(1).map((cells, i) => ({ cells, line: i + 2 })).filter((r) => r.cells.some((c) => c.trim() !== ''));
   if (!data.length) { err(1, 'There are no product rows.'); return plan; }
@@ -199,6 +217,15 @@ export function planImport(text: string, existing: ReadonlyMap<string, Product>,
     groups.set(h, [...(groups.get(h) ?? []), r]);
   }
   if (groups.size > MAX_CSV_PRODUCTS) { err(1, `At most ${MAX_CSV_PRODUCTS} products per file (this has ${groups.size}).`); return plan; }
+
+  // The stock keys bundles hold, by their product (core/bundles.ts).
+  const inBundles = new Map<string, string[]>();
+  for (const b of existing.values()) {
+    for (const i of b.bundle?.items ?? []) {
+      const of = i.key.split(':')[0];
+      inBundles.set(of, [...(inBundles.get(of) ?? []), i.key]);
+    }
+  }
 
   const parseInt0 = (s: string) => (/^\d+$/.test(s) ? Number(s) : NaN);
   const parsePrice = (s: string): number | null => {
@@ -279,6 +306,14 @@ export function planImport(text: string, existing: ReadonlyMap<string, Product>,
       }
     }
 
+    // ── Custom fields ──
+    for (const f of fieldDefs) {
+      if (!has(fieldColumn(f))) continue;
+      const r = parseFieldValue(f.type, raw(first, fieldColumn(f)) ?? '');
+      if (!r.ok) err(first.line, `${fieldColumn(f)} ${r.error}.`);
+      else (p.fields ??= {})[f.key] = r.value;
+    }
+
     // ── Variants ──
     const optionsDefined = has('option1_name');
     const names = [1, 2, 3].map((n) => cellOf(first, `option${n}_name`) ?? '').filter(Boolean);
@@ -298,6 +333,13 @@ export function planImport(text: string, existing: ReadonlyMap<string, Product>,
       if (c === null) { err(r.line, `“${s.slice(0, 20)}” is not a compare-at price like 79.00.`); return undefined; }
       if (price !== undefined && c <= price) { err(r.line, 'Compare-at price must be higher than the price, or empty.'); return undefined; }
       return c;
+    };
+    const backorderOf = (r: { cells: string[]; line: number }): string | null | undefined => {
+      if (!has('backorder_date')) return undefined;
+      const s = (cellOf(r, 'backorder_date') ?? '').trim();
+      if (s === '') return null;
+      if (!isShipDate(s)) { err(r.line, `“${s.slice(0, 20)}” is not a date like 2027-03-31.`); return undefined; }
+      return s;
     };
     const barcodeOf = (r: { cells: string[] }): string | undefined => (has('barcode') ? cleanBarcode(cellOf(r, 'barcode') ?? '') : undefined);
     const lineHasError = (line: number) => plan.errors.some((e) => e.line === line);
@@ -326,7 +368,7 @@ export function planImport(text: string, existing: ReadonlyMap<string, Product>,
         seen.add(k);
         const price = priceOf(r, base);
         values.forEach((v, i) => { if (!optionValues[i].includes(v)) optionValues[i].push(v); });
-        variants.push({ id: null, options: values, priceCents: price ?? 0, sku: (cellOf(r, 'sku') ?? '').slice(0, 60), qty: qtyOf(r), compareAtCents: compareOf(r, price), barcode: barcodeOf(r) });
+        variants.push({ id: null, options: values, priceCents: price ?? 0, sku: (cellOf(r, 'sku') ?? '').slice(0, 60), qty: qtyOf(r), compareAtCents: compareOf(r, price), barcode: barcodeOf(r), backorder: backorderOf(r) });
       }
       if (variants.length > MAX_VARIANTS) err(first.line, `At most ${MAX_VARIANTS} variants per product (this has ${variants.length}).`);
       if (names.length > MAX_OPTIONS) err(first.line, `At most ${MAX_OPTIONS} options.`);
@@ -343,12 +385,39 @@ export function planImport(text: string, existing: ReadonlyMap<string, Product>,
       const price = priceOf(first, old?.priceCents);
       if (price === undefined) { if (!lineHasError(first.line)) err(first.line, has('price') ? 'A new product needs a price.' : 'A new product needs a price (add the "price" column).'); } else if (has('price') || !old) p.priceCents = price;
       p.qty = qtyOf(first);
+      const bo = backorderOf(first);
+      if (bo !== undefined) p.backorder = bo;
       const cmp = compareOf(first, price ?? old?.priceCents);
       if (cmp !== undefined) p.compareAtCents = cmp;
       const bc = barcodeOf(first);
       if (bc !== undefined) p.barcode = bc;
       if (optionsDefined) { p.options = []; p.variants = []; p.removedVariants = old?.variants.length ?? 0; }
       if (has('sku') && (cellOf(first, 'sku') ?? '') !== '') plan.warnings.push(`Line ${first.line}: “sku” is only used on variants, so it was ignored for ${slug}.`);
+    }
+
+    // Digital products and gift cards are never backordered (bundles: below).
+    if (!canBackorder({ kind: p.kind ?? old?.kind ?? 'physical' })) {
+      if (p.backorder || p.variants?.some((v) => v.backorder)) plan.warnings.push(`Line ${first.line}: “${slug}” is digital, which can’t be backordered, so its ship date was ignored.`);
+      p.backorder = undefined;
+      for (const v of p.variants ?? []) v.backorder = undefined;
+    }
+
+    // ── Bundles ──
+    if (old?.bundle) {
+      if (p.variants?.length) err(first.line, `“${slug}” is a bundle, so it can’t have options.`);
+      if (p.kind === 'digital') err(first.line, `“${slug}” is a bundle, so it can’t be digital.`);
+      if (p.qty !== null) plan.warnings.push(`Line ${first.line}: “${slug}” is a bundle and has no stock of its own, so its quantity was ignored.`);
+      if (p.backorder) plan.warnings.push(`Line ${first.line}: “${slug}” is a bundle, which can’t be backordered, so its ship date was ignored.`);
+      p.backorder = undefined;
+      p.qty = null;
+    }
+    const used = inBundles.get(slug);
+    if (used) {
+      if (p.kind === 'digital' || p.preorderNote) err(first.line, `“${slug}” is part of a bundle, so it can’t be digital or a pre-order.`);
+      if (p.variants) {
+        const stays = new Set(p.variants.length ? p.variants.filter((v) => v.id).map((v) => `${slug}:${v.id}`) : [slug]);
+        if (used.some((k) => !stays.has(k))) err(first.line, `“${slug}” is part of a bundle, and these rows would remove the item the bundle holds. Change the bundle first.`);
+      }
     }
 
     if (plan.errors.length === before) {
@@ -416,6 +485,11 @@ export async function applyPlan(db: D1Database, plan: Plan, existing: ReadonlyMa
       stmts.push(db.prepare(`UPDATE products SET ${sets.map(([c], i) => `${c} = ?${i + 1}`).join(', ')} WHERE slug = ?${sets.length + 1}`).bind(...sets.map(([, v]) => v as never), p.slug));
     }
 
+    // After the stock row is written (or made).
+    const setBackorder = (key: string, date: string | null | undefined) => {
+      if (date !== undefined) stmts.push(db.prepare('UPDATE stock SET backorder_date = ?1 WHERE slug = ?2').bind(date, key));
+    };
+
     if (p.variants) {
       const keep = new Set<string>();
       p.variants.forEach((v, position) => {
@@ -424,11 +498,13 @@ export async function applyPlan(db: D1Database, plan: Plan, existing: ReadonlyMa
           stmts.push(db.prepare('UPDATE product_variants SET position = ?1, price_cents = ?2, sku = ?3, compare_at_cents = CASE WHEN ?6 THEN ?7 ELSE compare_at_cents END, barcode = CASE WHEN ?8 THEN ?9 ELSE barcode END WHERE product_slug = ?4 AND id = ?5')
             .bind(position, v.priceCents, v.sku, p.slug, v.id, v.compareAtCents !== undefined ? 1 : 0, v.compareAtCents ?? null, v.barcode !== undefined ? 1 : 0, v.barcode ?? ''));
           setStock(`${p.slug}:${v.id}`, v.qty, true);
+          setBackorder(`${p.slug}:${v.id}`, v.backorder);
         } else {
           const id = newVariantId();
           stmts.push(db.prepare('INSERT INTO product_variants (product_slug, id, position, option1, option2, option3, price_cents, sku, compare_at_cents, barcode) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)')
             .bind(p.slug, id, position, v.options[0], v.options[1] ?? null, v.options[2] ?? null, v.priceCents, v.sku, v.compareAtCents ?? null, v.barcode ?? ''));
           setStock(`${p.slug}:${id}`, v.qty, false);
+          setBackorder(`${p.slug}:${id}`, v.backorder);
         }
       });
       for (const v of old?.variants ?? []) {
@@ -443,6 +519,12 @@ export async function applyPlan(db: D1Database, plan: Plan, existing: ReadonlyMa
     } else {
       setStock(p.slug, p.qty, !!old && stockBefore[p.slug] !== undefined);
     }
+    setBackorder(p.slug, p.backorder);
+
+    if (p.fields) stmts.push(...fieldStatements(db, 'product', p.slug, p.fields, now));
+
+    // Last: imported stock goes to waiting backorders first.
+    stmts.push(fillStatement(db, now));
 
     try {
       const res = await db.batch(stmts);

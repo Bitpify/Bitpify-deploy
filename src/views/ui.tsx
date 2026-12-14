@@ -348,7 +348,7 @@ export const CartDrawer: FC<{ scheme: string }> = ({ scheme }) => (
         <div class="cd-lines" data-drawer-lines></div>
       </div>
       <footer class="cd-foot" data-drawer-foot hidden>
-        <div class="cd-row" data-drawer-discount hidden><span data-drawer-discount-label>{t('Discount')}</span><span data-drawer-discount-fiat></span></div>
+        <div data-drawer-discount hidden></div>
         <div class="cd-row cd-total"><span>{t('Total')}</span><b data-drawer-total></b></div>
         <p class="hint">{t('Shipping is quoted with the invoice.')}</p>
         <a class="btn btn-primary sf-block" href="/shop/checkout">{t('Checkout')}</a>
@@ -400,7 +400,7 @@ export const StoreLayout: FC<{
   policies?: { path: string; title: string }[];
   children?: Child;
 }> = ({ title, settings, customer, theme, editor, flash, turnstile, description, image, noindex = true, canonical, ogType, jsonLd, active, sections, policies, children }) => {
-  const ctx = { theme, settings, customer, active, editor, policies };
+  const ctx = { theme, settings, customer, active, editor, policies, turnstileKey: '' }; // header and footer have no forms that need it
   const lang = currentLang();
   return (
     <html lang={lang} class={editor ? 't-editor' : undefined} data-number-locale={lang === 'en' ? undefined : numberLocale(lang)}>

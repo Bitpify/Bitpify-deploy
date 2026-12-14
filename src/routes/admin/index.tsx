@@ -44,10 +44,14 @@ import products from './products';
 import theme from './theme';
 import collections from './collections';
 import discounts from './discounts';
+import priceRules from './priceRules';
+import giftCards from './giftCards';
 import shipping from './shipping';
 import taxes from './taxes';
 import analytics from './analytics';
 import orderTools from './orderTools';
+import exchangesAdmin from './exchanges';
+import orderChangeAdmin from './orderChange';
 import { blogAdmin, contentApi, pagesAdmin, policiesAdmin } from './content';
 import { bulkTranslateRoutes, translateRoutes } from './translations';
 import customers from './customers';
@@ -55,6 +59,8 @@ import redirects from './redirects';
 import webhooks from './webhooks';
 import newsletter from './newsletter';
 import settings from './settings';
+import customFields from './customFields';
+import apiTokens from './apiTokens';
 
 const admin = new Hono<AppEnv>();
 
@@ -568,7 +574,8 @@ admin.get('/', async (c) => {
   const k = counts.results[0] ?? {};
   await seedCatalog(db);
   const stockRows = seeStock ? await readAllStock(db).catch(() => ({} as Record<string, number>)) : {};
-  const low = seeStock ? (await loadProducts(db, { status: 'active' })).flatMap((p) => (p.variants.length
+  // A bundle runs low because an item does: the item is listed, not both.
+  const low = seeStock ? (await loadProducts(db, { status: 'active' })).filter((p) => !p.bundle).flatMap((p) => (p.variants.length
     ? p.variants.map((v) => ({ slug: v.key, name: `${p.name} — ${v.title}` }))
     : [{ slug: p.slug, name: p.name }])).filter((x) => (stockRows[x.slug] ?? 0) <= s.low_stock_threshold) : [];
   const out = low.filter((x) => (stockRows[x.slug] ?? 0) <= 0).length;
@@ -707,6 +714,8 @@ admin.get('/search', async (c) => {
 
 admin.route('/orders/abandoned', checkoutsAdmin);
 admin.route('/orders/issues', issuesAdmin);
+admin.route('/orders', exchangesAdmin);
+admin.route('/orders', orderChangeAdmin);
 admin.route('/orders', orderTools);
 admin.route('/orders', orders);
 admin.route('/subscriptions', subscriptionsAdmin);
@@ -716,6 +725,8 @@ admin.route('/collections', translateRoutes('collection'));
 admin.route('/pages', translateRoutes('page'));
 admin.route('/blog/posts', translateRoutes('article'));
 admin.route('/blog/blogs', translateRoutes('blog'));
+admin.route('/settings/custom-fields', customFields);
+admin.route('/settings/api', apiTokens);
 admin.route('/settings/policies', translateRoutes('policy'));
 admin.route('/products/reviews', reviewsAdmin);
 admin.route('/products', products);
@@ -723,7 +734,10 @@ admin.route('/products', products);
 admin.route('/theme/translate', bulkTranslateRoutes());
 admin.route('/theme', theme);
 admin.route('/collections', collections);
+// Before the discounts, so /discounts/price-rules is not read as a discount id.
+admin.route('/discounts/price-rules', priceRules);
 admin.route('/discounts', discounts);
+admin.route('/gift-cards', giftCards);
 admin.route('/pages', pagesAdmin);
 admin.route('/blog', blogAdmin);
 admin.route('/redirects', redirects);

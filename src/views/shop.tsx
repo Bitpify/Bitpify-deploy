@@ -2,8 +2,11 @@
 // Copyright (C) 2026 MrCryptHODL, trading as Bitpify.com, and the Bitpify contributors.
 
 /** @jsxImportSource hono/jsx */
+import { FieldList } from './customFields';
+import type { FieldValue } from '../core/customFields';
 import { EAGER_CARDS, imageSrcSet, SIZES } from '../core/images';
 import type { PublicPlan } from '../core/subscriptions';
+import type { Offer } from '../core/priceRules';
 import type { FC } from 'hono/jsx';
 import { Stars } from './reviews';
 import { raw } from 'hono/html';
@@ -13,9 +16,11 @@ import type { Product, Variant } from '../core/catalog';
 import type { Collection, CollectionSort } from '../core/collections';
 import { pageWindow } from '../core/paging';
 import { formatMoney, CURRENCY, productImageUrl } from '../core/catalog';
+import { isNarrowed, priceValue, type Facets, type Filters } from '../core/filters';
 import { LIMITS } from '../core/orderLimits';
 import { overpaymentThresholdLabel, paymentPolicy } from '../core/paymentPolicy';
 import { stockLabel } from '../core/stock';
+import { money } from '../lib/util';
 import { OPTIONAL_ACK, PAY_INFO_PATH, PHONE_POLICY, REASSURANCE, STORE_NAME, TAGLINE } from '../core/store';
 import { RETENTION } from '../lib/retention';
 import { centsToSats, formatBtc, isRateExpired, satsToInput, type BtcRate } from '../lib/btcRate';
@@ -25,7 +30,8 @@ import { Icon } from './ui';
 import type { SearchResult } from '../core/search';
 import { MAX_QUERY } from '../core/search';
 import { plainText } from '../core/markdown';
-import { numberLocale, t, tj } from '../i18n/index.ts';
+import { dateLocale, numberLocale, t, tj } from '../i18n/index.ts';
+import { formatShipDate } from '../core/backorders';
 
 /**
  * Storefront pages, rendered by the Worker. Browser code lives in
@@ -39,10 +45,11 @@ export type ShopData = {
   rate: BtcRate | null;
   invoiceHours: number;
   /** By stock key: a slug, or `<slug>:<variant id>` for each variant. */
-  products: Record<string, { name: string; variant: string | null; options: string[] | null; product: string; priceCents: number; wasCents?: number; /** Exact price in sats when the product is priced in BTC. */ priceSats?: number; wasSats?: number; image: string; stock: number | null; preorder?: string; /** Pay what you want (core/pwyw.ts): the bounds and suggestion, in the product's price unit. The server checks them again. */ pwyw?: PwywTerms }>;
+  products: Record<string, { name: string; variant: string | null; options: string[] | null; product: string; priceCents: number; wasCents?: number; /** Exact price in sats when the product is priced in BTC. */ priceSats?: number; wasSats?: number; image: string; stock: number | null; /** Ship date when the item can be backordered (core/backorders.ts). */ backorder?: string; preorder?: string; /** Pay what you want (core/pwyw.ts): the bounds and suggestion, in the product's price unit. The server checks them again. */ pwyw?: PwywTerms }>;
 };
 
-export function shopData(products: readonly Product[], stock: Record<string, number | null>, rate: BtcRate | null): ShopData {
+export function shopData(products: readonly Product[], stock: Record<string, number | null>, rate: BtcRate | null, backorder: Record<string, string> = {}): ShopData {
+  const bo = (key: string) => (backorder[key] ? { backorder: backorder[key] } : {});
   return {
     currency: CURRENCY,
     maxPerPiece: LIMITS.maxPerPiece,
@@ -50,8 +57,8 @@ export function shopData(products: readonly Product[], stock: Record<string, num
     invoiceHours: paymentPolicy.invoiceExpiryHours,
     // A BTC-priced product without a rate can't be bought, so the browser doesn't get it.
     products: Object.fromEntries(products.filter((p) => !p.unpriced).flatMap((p): [string, ShopData['products'][string]][] => (p.variants.length
-      ? p.variants.map((v) => [v.key, { name: p.name, variant: v.title, options: v.options, product: p.slug, priceCents: v.priceCents, ...(v.priceSats !== null ? { priceSats: v.priceSats } : {}), ...(saleOf(v.priceCents, v.compareAtCents) ? { wasCents: v.compareAtCents!, ...(v.compareAtSats !== null ? { wasSats: v.compareAtSats } : {}) } : {}), image: productImageUrl(v.image ?? p.image), stock: stock[v.key] ?? null, ...(p.preorderNote ? { preorder: p.preorderNote } : {}) }])
-      : [[p.slug, { name: p.name, variant: null, options: null, product: p.slug, priceCents: p.priceCents, ...(p.priceSats !== null ? { priceSats: p.priceSats } : {}), ...(saleOf(p.priceCents, p.compareAtCents) ? { wasCents: p.compareAtCents!, ...(p.compareAtSats !== null ? { wasSats: p.compareAtSats } : {}) } : {}), image: productImageUrl(p.image), stock: stock[p.slug] ?? null, ...(p.preorderNote ? { preorder: p.preorderNote } : {}), ...(p.pwyw ? { pwyw: p.pwyw } : {}) }]]))),
+      ? p.variants.map((v) => [v.key, { name: p.name, variant: v.title, options: v.options, product: p.slug, priceCents: v.priceCents, ...(v.priceSats !== null ? { priceSats: v.priceSats } : {}), ...(saleOf(v.priceCents, v.compareAtCents) ? { wasCents: v.compareAtCents!, ...(v.compareAtSats !== null ? { wasSats: v.compareAtSats } : {}) } : {}), image: productImageUrl(v.image ?? p.image), stock: stock[v.key] ?? null, ...bo(v.key), ...(p.preorderNote ? { preorder: p.preorderNote } : {}) }])
+      : [[p.slug, { name: p.name, variant: null, options: null, product: p.slug, priceCents: p.priceCents, ...(p.priceSats !== null ? { priceSats: p.priceSats } : {}), ...(saleOf(p.priceCents, p.compareAtCents) ? { wasCents: p.compareAtCents!, ...(p.compareAtSats !== null ? { wasSats: p.compareAtSats } : {}) } : {}), image: productImageUrl(p.image), stock: stock[p.slug] ?? null, ...bo(p.slug), ...(p.preorderNote ? { preorder: p.preorderNote } : {}), ...(p.pwyw ? { pwyw: p.pwyw } : {}) }]]))),
   };
 }
 
@@ -102,16 +109,21 @@ export const minSats = (p: Product): number | null => {
   return Math.min(...list);
 };
 
-const StockBadge: FC<{ qty: number | null }> = ({ qty }) => (
-  <span id="stock-badge" class={`stock-badge ${qty === null ? 'unknown' : qty <= 0 ? 'out' : 'in'}`}>{stockLabel(qty, 'short')}</span>
-);
+const StockBadge: FC<{ qty: number | null; backorder?: string }> = ({ qty, backorder }) => {
+  const waiting = !!backorder && qty !== null && qty <= 0;
+  return <span id="stock-badge" class={`stock-badge ${qty === null ? 'unknown' : qty <= 0 && !waiting ? 'out' : 'in'}`}>{waiting ? t('On backorder') : stockLabel(qty, 'short')}</span>;
+};
 
-export const ProductCard: FC<{ p: Product; stock: number | null; rate: BtcRate | null; eager?: boolean }> = ({ p, stock, rate, eager }) => (
+/** What the product page says under an item that can be backordered; shop.js rewrites it for the picked variant. */
+const backorderText = (qty: number | null, date: string) =>
+  qty !== null && qty <= 0 ? t('You pay now; we ship by {date}.', { date: formatShipDate(date, dateLocale()) }) : t('Orders beyond the stock shown ship by {date}.', { date: formatShipDate(date, dateLocale()) });
+
+export const ProductCard: FC<{ p: Product; stock: number | null; backorder?: boolean; rate: BtcRate | null; eager?: boolean }> = ({ p, stock, backorder, rate, eager }) => (
   <a class="p-card" href={`/shop/${p.slug}`}>
     <div class="p-img">
       {p.image ? <img src={productImageUrl(p.image)} srcset={imageSrcSet(productImageUrl(p.image)) || undefined} sizes={SIZES.card} alt="" loading={eager ? 'eager' : 'lazy'} decoding={eager ? undefined : 'async'} /> : <Icon name="image" />}
       {p.images[1] ? <img class="p-img2" src={productImageUrl(p.images[1])} srcset={imageSrcSet(productImageUrl(p.images[1])) || undefined} sizes={SIZES.card} alt="" aria-hidden="true" loading="lazy" decoding="async" /> : null}
-      {stock !== null && stock <= 0 ? <span class="p-sold">{t('Sold out')}</span> : p.preorderNote ? <span class="p-pre">{t('Pre-order')}</span> : !p.variants.length && saleOf(p.priceCents, p.compareAtCents) ? <span class="p-pre p-sale">{t('Sale')}</span> : null}
+      {stock !== null && stock <= 0 ? backorder ? <span class="p-pre">{t('Backorder')}</span> : <span class="p-sold">{t('Sold out')}</span> : p.preorderNote ? <span class="p-pre">{t('Pre-order')}</span> : !p.variants.length && saleOf(p.priceCents, p.compareAtCents) ? <span class="p-pre p-sale">{t('Sale')}</span> : null}
     </div>
     <div class="p-body">
       <h3>{p.name}</h3>
@@ -131,8 +143,8 @@ export const SORT_OPTIONS: { value: CollectionSort; label: string }[] = [
 ];
 
 /** All products, or one collection: heading, sort and an in-stock filter, product grid. */
-export type GridLayout = { columns: string; showDescription: boolean; showImage: boolean; showFilters: boolean };
-export type ProductLayout = { gallery: 'left' | 'right'; breadcrumb: boolean; description: boolean; specs: boolean };
+export type GridLayout = { columns: string; showDescription: boolean; showImage: boolean; showFilters: boolean; showFields?: boolean };
+export type ProductLayout = { gallery: 'left' | 'right'; breadcrumb: boolean; description: boolean; specs: boolean; fields?: boolean };
 export type PageLayout = { width: 'narrow' | 'wide'; alignment: 'left' | 'center'; showTitle: boolean };
 const GRID_DEFAULT: GridLayout = { columns: 'auto', showDescription: true, showImage: true, showFilters: true };
 const PRODUCT_DEFAULT: ProductLayout = { gallery: 'left', breadcrumb: true, description: true, specs: true };
@@ -153,14 +165,57 @@ export const Pagination: FC<{ page: number; pages: number; base: string }> = ({ 
   );
 };
 
+const NO_FACETS: Facets = { options: [], price: false };
+const NO_FILTERS: Filters = { available: false, min: null, max: null, options: {} };
+
+/**
+ * One drop-down per product option, and one for the price. They are <details> with their own
+ * Apply button, so several values can be ticked before the page reloads, with or without script.
+ */
+const FilterMenus: FC<{ facets: Facets; filters: Filters }> = ({ facets, filters }) => {
+  const priced = filters.min !== null || filters.max !== null;
+  return (
+    <>
+      {facets.options.map((o) => {
+        const chosen = filters.options[o.name] ?? [];
+        return (
+          <details class="facet" name="facet">
+            <summary>{o.name}{chosen.length ? ` (${chosen.length})` : ''}</summary>
+            <div class="facet-panel">
+              {o.values.map((v) => <label class="check"><input type="checkbox" name={`o.${o.name}`} value={v} checked={chosen.includes(v)} /> {v}</label>)}
+              <button class="btn" type="submit">{t('Apply')}</button>
+            </div>
+          </details>
+        );
+      })}
+      {facets.price || priced ? (
+        <details class="facet" name="facet">
+          <summary>{t('Price')}{priced ? ' (1)' : ''}</summary>
+          <div class="facet-panel">
+            <label>{t('Minimum price')} ({CURRENCY})<input type="number" name="min" min="0" step="0.01" inputmode="decimal" value={priceValue(filters.min)} /></label>
+            <label>{t('Maximum price')} ({CURRENCY})<input type="number" name="max" min="0" step="0.01" inputmode="decimal" value={priceValue(filters.max)} /></label>
+            <button class="btn" type="submit">{t('Apply')}</button>
+          </div>
+        </details>
+      ) : null}
+    </>
+  );
+};
+
 export const ShopIndexPage: FC<{
-  products: Product[]; stock: Record<string, number | null>; rate: BtcRate | null;
-  title?: string; description?: string; image?: string | null; sort?: CollectionSort; available?: boolean; total?: number; layout?: GridLayout;
+  products: Product[]; stock: Record<string, number | null>; backorder?: Record<string, string>; rate: BtcRate | null;
+  title?: string; description?: string; image?: string | null; sort?: CollectionSort; facets?: Facets; filters?: Filters; total?: number; layout?: GridLayout;
   /** Which page of `count` products this is, and the URL (with sort and filter) the page links build on. */
   paging?: { page: number; pages: number; count: number; base: string };
-}> = ({ products, stock, rate, title = 'Shop', description, image: image0, sort = 'manual', available = false, total, layout = GRID_DEFAULT, paging }) => {
+  /** The collection's custom fields (core/customFields.ts). */
+  fields?: FieldValue[];
+}> = ({ products, stock, backorder = {}, rate, title = 'Shop', description, image: image0, sort = 'manual', facets = NO_FACETS, filters = NO_FILTERS, total, layout = GRID_DEFAULT, paging, fields = [] }) => {
   const count = paging?.count ?? products.length;
   const image = layout.showImage ? image0 : null;
+  const { available } = filters;
+  const narrowed = isNarrowed(filters);
+  // Clearing keeps the sort order.
+  const clear = sort === 'manual' ? '?' : `?sort=${sort}`;
   return (
   <section class="section">
     {layout.showDescription ? (
@@ -172,10 +227,13 @@ export const ShopIndexPage: FC<{
       </div>
     </div>
     ) : <h1 class="sr-only">{title}</h1>}
+    {layout.showFields !== false && fields.some((f) => f.show) ? <div class="collection-fields"><FieldList fields={fields.filter((f) => f.show)} /></div> : null}
     {layout.showFilters ? (
     <form class="facets" method="get" data-autosubmit>
       <label class="check"><input type="checkbox" name="available" value="1" checked={available} /> {t('In stock only')}</label>
+      <FilterMenus facets={facets} filters={filters} />
       <span class="muted">{total !== undefined && total !== count ? t('{n} of {total} products', { n: count, total }) : count === 1 ? t('1 product') : t('{n} products', { n: count })}</span>
+      {narrowed ? <a href={clear}>{t('Clear filters')}</a> : null}
       <label class="facet-sort">{t('Sort by')}
         <select name="sort">{SORT_OPTIONS.map((o) => <option value={o.value} selected={o.value === sort}>{t(o.label)}</option>)}</select>
       </label>
@@ -183,8 +241,10 @@ export const ShopIndexPage: FC<{
     </form>
     ) : null}
     {products.length
-      ? <div class={`p-grid${layout.columns !== 'auto' ? ` cols-${layout.columns}` : ''}`}>{products.map((x, i) => <ProductCard p={x} stock={stock[x.slug] ?? null} rate={rate} eager={i < EAGER_CARDS} />)}</div>
-      : <div class="card empty"><b>{available ? t('Nothing in stock here right now') : t('Nothing for sale yet')}</b>{available ? <a href="?">{t('Show sold-out items too')}</a> : t('Check back soon.')}</div>}
+      ? <div class={`p-grid${layout.columns !== 'auto' ? ` cols-${layout.columns}` : ''}`}>{products.map((x, i) => <ProductCard p={x} stock={stock[x.slug] ?? null} backorder={!!backorder[x.slug]} rate={rate} eager={i < EAGER_CARDS} />)}</div>
+      : narrowed
+        ? <div class="card empty"><b>{t('No products match these filters')}</b><a href={clear}>{t('Clear filters')}</a></div>
+        : <div class="card empty"><b>{available ? t('Nothing in stock here right now') : t('Nothing for sale yet')}</b>{available ? <a href="?">{t('Show sold-out items too')}</a> : t('Check back soon.')}</div>}
     {paging && paging.pages > 1 ? <Pagination page={paging.page} pages={paging.pages} base={paging.base} /> : null}
   </section>
   );
@@ -229,18 +289,22 @@ const PwywField: FC<{ t: PwywTerms }> = ({ t: w }) => (
  * The variant a product page opens on: ?variant=<id> if it exists, else the
  * first one in stock, else the first.
  */
-export function initialVariant(p: Product, stock: Record<string, number | null>, wanted?: string | null): Variant | null {
+export function initialVariant(p: Product, stock: Record<string, number | null>, wanted?: string | null, backorder: Record<string, string> = {}): Variant | null {
   if (!p.variants.length) return null;
-  return p.variants.find((v) => v.id === wanted) ?? p.variants.find((v) => (stock[v.key] ?? 1) > 0) ?? p.variants[0];
+  return p.variants.find((v) => v.id === wanted) ?? p.variants.find((v) => (stock[v.key] ?? 1) > 0) ?? p.variants.find((v) => !!backorder[v.key]) ?? p.variants[0];
 }
 
-export const ProductPage: FC<{ p: Product; stock: Record<string, number | null>; rate: BtcRate | null; variant?: string | null; layout?: ProductLayout; plans?: PublicPlan[]; signedIn?: boolean }> = ({ p, stock: stockBy, rate, variant: wanted, layout = PRODUCT_DEFAULT, plans = [], signedIn = false }) => {
-  const v = initialVariant(p, stockBy, wanted);
+/** What a bundle contains, for its product page: names in the page's language, linked where the item is on sale. */
+export type BundleContent = { name: string; quantity: number; href: string | null };
+
+export const ProductPage: FC<{ contents?: BundleContent[]; p: Product; stock: Record<string, number | null>; backorder?: Record<string, string>; rate: BtcRate | null; variant?: string | null; layout?: ProductLayout; plans?: PublicPlan[]; signedIn?: boolean; fields?: FieldValue[]; offers?: Offer[] }> = ({ contents = [], p, stock: stockBy, backorder = {}, rate, variant: wanted, layout = PRODUCT_DEFAULT, plans = [], signedIn = false, fields = [], offers = [] }) => {
+  const v = initialVariant(p, stockBy, wanted, backorder);
   const key = v ? v.key : p.slug;
   const stock = stockBy[key] ?? null;
-  const allSoldOut = (stockBy[p.slug] ?? null) !== null && (stockBy[p.slug] ?? 0) <= 0;
-  const soldOut = stock !== null && stock <= 0;
-  const cap = Math.max(1, Math.min(LIMITS.maxPerPiece, stock ?? LIMITS.maxPerPiece));
+  const date = backorder[key];
+  const allSoldOut = (stockBy[p.slug] ?? null) !== null && (stockBy[p.slug] ?? 0) <= 0 && !backorder[p.slug];
+  const soldOut = stock !== null && stock <= 0 && !date;
+  const cap = date ? LIMITS.maxPerPiece : Math.max(1, Math.min(LIMITS.maxPerPiece, stock ?? LIMITS.maxPerPiece));
   const mainImage = v?.image ?? p.image;
   return (
     <section class="section product" data-slug={key} data-product={p.slug}>
@@ -265,7 +329,23 @@ export const ProductPage: FC<{ p: Product; stock: Record<string, number | null>;
           <h1>{p.name}</h1>
           {p.rating ? <a class="p-rating" href="#reviews"><Stars r={p.rating} /></a> : null}
           <div id="product-price"><Price cents={v ? v.priceCents : p.priceCents} sats={v ? v.priceSats : p.priceSats} wasSats={v ? v.compareAtSats : p.compareAtSats} unpriced={p.unpriced} rate={rate} size="product" note from={!!p.pwyw} sale={!p.pwyw} was={p.pwyw ? null : saleOf(v ? v.priceCents : p.priceCents, v ? v.compareAtCents : p.compareAtCents)?.wasCents} /></div>
-          <StockBadge qty={stock} />
+          {offers.map((o) => (
+            <div class="price-breaks">
+              <p><b>{o.title}</b>{o.minOrderCents > 0 ? <span class="muted"> · {t('On orders of {amount} or more', { amount: money(o.minOrderCents) })}</span> : null}</p>
+              <ul>
+                {o.tiers.map((x) => (
+                  <li>{'percent' in x ? t('{qty} or more: {percent}% off each', { qty: x.qty, percent: x.percent }) : t('{qty} or more: {price} each', { qty: x.qty, price: money(x.cents) })}</li>
+                ))}
+              </ul>
+            </div>
+          ))}
+          <StockBadge qty={stock} backorder={date} />
+          {contents.length ? (
+            <div class="bundle-contents">
+              <p><b>{t('This bundle contains')}</b></p>
+              <ul>{contents.map((x) => <li>{x.quantity} × {x.href ? <a href={x.href}>{x.name}</a> : x.name}</li>)}</ul>
+            </div>
+          ) : null}
           {allSoldOut ? (
             <p class="muted">{t('Sold out. Join the newsletter at the bottom of the page to hear about restocks.')}</p>
           ) : (
@@ -306,6 +386,7 @@ export const ProductPage: FC<{ p: Product; stock: Record<string, number | null>;
                 <button type="button" class="btn btn-primary sf-lg" data-buy-now={key} data-buy-label={p.preorderNote ? t('Pre-order') : t('Buy now')} disabled={soldOut}>{soldOut ? t('Sold out') : p.preorderNote ? t('Pre-order') : t('Buy now')}</button>
                 <button type="button" class="btn sf-lg" data-add-to-cart={key} disabled={soldOut}>{t('Add to cart')}</button>
               </div>
+              {backorder[p.slug] ? <p class="notice preorder-note backorder-note" id="backorder-note" hidden={!date}><b>{t('Backorder.')}</b> <span data-backorder-text>{date ? backorderText(stock, date) : ''}</span></p> : null}
               {p.preorderNote ? <p class="notice preorder-note"><b>{t('Pre-order.')}</b> {t('{date}. You pay now; we ship when it is ready.', { date: p.preorderNote })}</p> : null}
               {p.kind === 'digital' ? <p class="hint digital-note"><b>{t('Digital download.')}</b> {p.licenseKeys ? t('Nothing ships: your download link and license key arrive by email once the payment confirms.') : t('Nothing ships: your download link arrives by email once the payment confirms.')}</p> : null}
               <p class="hint" id="add-status" role="status" aria-live="polite"></p>
@@ -319,6 +400,7 @@ export const ProductPage: FC<{ p: Product; stock: Record<string, number | null>;
               {p.specs.map((s) => <div><dt>{s.label}</dt><dd>{s.value}</dd></div>)}
             </dl>
           ) : null}
+          {layout.fields !== false ? <FieldList fields={fields.filter((f) => f.show)} /> : null}
         </div>
       </div>
     </section>
@@ -409,9 +491,9 @@ export const CartPage: FC = () => (
               <button type="button" class="btn" id="cart-code-apply">{t('Apply')}</button>
             </div>
             <p class="field-error" id="cart-code-error" role="alert" hidden></p>
-            <p class="discount-tag" id="cart-code-tag" hidden><span id="cart-code-name"></span><button type="button" class="link-btn" id="cart-code-remove" aria-label={t('Remove the discount code')}>{t('Remove')}</button></p>
+            <div class="discount-tags" id="cart-code-tag" hidden></div>
           </div>
-          <div class="spread summary-discount" id="cart-discount" hidden><span class="muted" id="cart-discount-label">{t('Discount')}</span><span id="cart-discount-fiat"></span></div>
+          <div id="cart-discount" hidden></div>
           <div class="spread summary-total"><span>{t('Total')}</span><b id="cart-total">{formatMoney(0)}</b></div>
           <p class="hint free-ship" id="free-shipping" hidden></p>
           <a id="checkout-btn" class="btn btn-primary sf-block" href="/shop/checkout" aria-disabled="true">{t('Checkout')}</a>
@@ -499,7 +581,7 @@ const TipBox: FC<{ t: TipSettings }> = ({ t: tips }) => (
   </fieldset>
 );
 
-export const CheckoutPage: FC<{ siteKey: string; turnstileSkipped: boolean; paymentsReady?: boolean; saveCheckout?: boolean; reminder?: boolean; contact: string; policies?: { path: string; title: string }[]; countries?: { code: string; name: string }[] | null; tips?: TipSettings | null }> = ({ siteKey, turnstileSkipped, paymentsReady = true, saveCheckout = false, reminder = false, contact, policies = [], countries = null, tips = null }) => (
+export const CheckoutPage: FC<{ siteKey: string; turnstileSkipped: boolean; paymentsReady?: boolean; saveCheckout?: boolean; reminder?: boolean; contact: string; policies?: { path: string; title: string }[]; countries?: { code: string; name: string }[] | null; tips?: TipSettings | null; credit?: number; giftCard?: boolean }> = ({ siteKey, turnstileSkipped, paymentsReady = true, saveCheckout = false, reminder = false, contact, policies = [], countries = null, tips = null, credit = 0, giftCard = false }) => (
   <section class="section" data-page="checkout" data-turnstile={siteKey ? 'on' : turnstileSkipped ? 'skip' : 'off'} data-payments={paymentsReady ? 'on' : 'off'} data-abandoned={saveCheckout ? 'on' : 'off'} data-phone={PHONE_POLICY}>
     <header class="sf-head">
       <p class="kicker">{STORE_NAME}</p>
@@ -524,15 +606,30 @@ export const CheckoutPage: FC<{ siteKey: string; turnstileSkipped: boolean; paym
               <button type="button" class="btn" id="discount-apply">{t('Apply')}</button>
             </div>
             <p class="field-error" id="discount-error" role="alert" hidden></p>
-            <p class="discount-tag" id="discount-tag" hidden><span id="discount-tag-code"></span><button type="button" class="link-btn" id="discount-remove" aria-label={t('Remove the discount code')}>{t('Remove')}</button></p>
+            <div class="discount-tags" id="discount-tag" hidden></div>
           </div>
           {tips?.enabled ? <TipBox t={tips} /> : null}
+          {giftCard ? (
+            <div class="discount-box" id="gift-box">
+              <div class="discount-entry">
+                <label class="sr-only" for="gift-code">{t('Gift card code')}</label>
+                <input id="gift-code" type="text" autocomplete="off" autocapitalize="characters" spellcheck={false} maxlength={40} placeholder={t('Gift card code')} />
+                <button type="button" class="btn" id="gift-apply">{t('Apply')}</button>
+              </div>
+              <p class="field-error" id="gift-error" role="alert" hidden></p>
+              <p class="discount-tag" id="gift-tag" hidden><span id="gift-tag-code"></span><button type="button" class="link-btn" id="gift-remove" aria-label={t('Remove the gift card')}>{t('Remove')}</button></p>
+            </div>
+          ) : null}
+          {credit > 0 ? <label class="check" id="credit-box"><input type="checkbox" id="use-credit" /> {t('Use my store credit ({amount})', { amount: money(credit) })}</label> : null}
           <div class="sub-lines" id="discount-lines" hidden>
             <div class="spread"><span class="muted">{t('Subtotal')}</span><span id="subtotal-fiat"></span></div>
-            <div class="spread discount-line" id="discount-row"><span class="muted" id="discount-label">{t('Discount')}</span><span id="discount-fiat"></span></div>
+            <div id="discount-row"></div>
             <div class="spread" id="tip-row" hidden><span class="muted">{t('Tip')}</span><span id="tip-fiat"></span></div>
             <div class="spread" id="shipping-row" hidden><span class="muted" id="shipping-label">{t('Shipping')}</span><span id="shipping-fiat"></span></div>
             <div class="spread" id="tax-row" hidden><span class="muted" id="tax-label">{t('Includes VAT')}</span><span id="tax-fiat"></span></div>
+            {giftCard ? <div class="spread" id="gift-row" hidden><span class="muted">{t('Gift card')}</span><span id="gift-fiat"></span></div> : null}
+            {credit > 0 ? <div class="spread" id="credit-row" hidden><span class="muted">{t('Store credit')}</span><span id="credit-fiat"></span></div> : null}
+            {giftCard || credit > 0 ? <div class="spread" id="due-row" hidden><span class="muted">{t('To pay in Bitcoin')}</span><span id="due-fiat"></span></div> : null}
           </div>
           <p class="hint free-ship" id="free-shipping" hidden></p>
           <div class="total-line">
@@ -672,7 +769,7 @@ export const PayInfoPage: FC<{ contact: string }> = ({ contact }) => {
 };
 
 /** /search: one form, then products as cards and everything else as a list. */
-export const SearchPage: FC<{ q: string; r: SearchResult | null; stock: Record<string, number | null>; rate: BtcRate | null }> = ({ q, r, stock, rate }) => {
+export const SearchPage: FC<{ q: string; r: SearchResult | null; stock: Record<string, number | null>; backorder?: Record<string, string>; rate: BtcRate | null }> = ({ q, r, stock, backorder = {}, rate }) => {
   const others = r ? [
     ...r.collections.map((c) => ({ kind: t('Collection'), title: c.title, href: `/collections/${c.handle}`, text: plainText(c.description, 160) })),
     ...r.pages.map((p) => ({ kind: t('Page'), title: p.title, href: `/pages/${p.handle}`, text: p.seoDescription || plainText(p.body, 160) })),
@@ -694,7 +791,7 @@ export const SearchPage: FC<{ q: string; r: SearchResult | null; stock: Record<s
       ) : null}
       {r?.products.length ? <>
         <h2 class="search-h">{t('Products')}</h2>
-        <div class="p-grid">{r.products.map((x) => <ProductCard p={x} stock={stock[x.slug] ?? null} rate={rate} />)}</div>
+        <div class="p-grid">{r.products.map((x) => <ProductCard p={x} stock={stock[x.slug] ?? null} backorder={!!backorder[x.slug]} rate={rate} />)}</div>
       </> : null}
       {others.length ? <>
         <h2 class="search-h">{t('Pages and posts')}</h2>

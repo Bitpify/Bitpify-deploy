@@ -331,6 +331,8 @@ dialog.modal[open]{animation:modal-in .16s ease-out}
 .chip span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .p-pre{position:absolute;top:8px;left:8px;padding:2px 8px;border-radius:999px;background:var(--accent,#f7931a);color:#0b0b0c;font-size:12px;font-weight:700}
 .preorder-note{margin:12px 0}
+.price-breaks{margin:10px 0;font-size:.92em}.price-breaks p{margin:0}.price-breaks ul{margin:4px 0 0;padding-left:18px}
+.bundle-contents{margin:10px 0}.bundle-contents p{margin:0}.bundle-contents ul{margin:4px 0 0;padding-left:18px}
 .tag-row{display:flex;gap:4px;flex-wrap:wrap;margin-top:4px}.tag-row .chip{padding:0 8px;font-size:12px;color:inherit;text-decoration:none}.tag-row .chip:hover{background:var(--surface-3,var(--border))}
 .chip-x{flex:none;width:24px;height:24px;border:0;border-radius:50%;background:transparent;color:inherit;font-size:16px;line-height:1;cursor:pointer}
 .chip-x:hover,.chip-x:focus-visible{background:rgba(255,255,255,.12)}
@@ -572,7 +574,10 @@ body.shop{background:radial-gradient(1200px 500px at 50% -200px,color-mix(in srg
 .specs{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));margin:0;border:1px solid var(--border);border-radius:14px;overflow:hidden;background:var(--surface)}
 .specs div{padding:12px 14px;box-shadow:1px 0 0 var(--border),0 1px 0 var(--border)}
 .specs dt{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--text-3);margin-bottom:4px}
-.specs dd{margin:0;font-weight:650}
+.specs dd{margin:0;font-weight:650;overflow-wrap:anywhere}
+.collection-fields{margin:0 0 18px}
+.custom-long{margin-top:18px;white-space:pre-line;overflow-wrap:anywhere}
+.custom-long h2{font-size:17px;margin:0 0 6px}
 .sf-steps{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
 .sf-step{border:1px solid var(--border);border-radius:16px;padding:20px;background:var(--surface)}
 .sf-step h3{margin:10px 0 6px;font-size:16px}.sf-step p{margin:0;color:var(--text-2);font-size:14px;line-height:1.55}
@@ -734,9 +739,16 @@ input[aria-invalid=true],textarea[aria-invalid=true]{border-color:var(--bad) !im
 .facets .check{font-size:14px}
 .facet-sort{margin-left:auto;display:flex;align-items:center;gap:8px;color:var(--text-2)}
 .facet-sort select{width:auto;height:34px}
+.facet{position:relative}
+.facet summary{cursor:pointer;list-style:none;display:flex;align-items:center;gap:8px;height:34px;padding:0 12px;border:1px solid var(--border);border-radius:var(--r)}
+.facet summary::-webkit-details-marker{display:none}
+.facet summary::after{content:'';width:6px;height:6px;margin-top:-3px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg)}
+.facet[open] summary::after{margin-top:3px;transform:rotate(225deg)}
+.facet-panel{position:absolute;left:0;top:calc(100% + 6px);z-index:30;display:flex;flex-direction:column;gap:10px;min-width:220px;max-height:320px;overflow:auto;padding:12px;background:var(--bg);border:1px solid var(--border);border-radius:var(--r);box-shadow:0 12px 32px rgba(0,0,0,.18)}
+.facet-panel label:not(.check){display:flex;flex-direction:column;gap:4px;color:var(--text-2)}
 .page-title.with-image{display:grid;grid-template-columns:160px 1fr;gap:20px;align-items:center}
 .collection-image{width:160px;height:160px;object-fit:cover;border-radius:var(--container-radius,12px);border:1px solid var(--border)}
-@media (max-width:640px){.page-title.with-image{grid-template-columns:1fr}.facet-sort{margin-left:0}}
+@media (max-width:640px){.page-title.with-image{grid-template-columns:1fr}.facet-sort{margin-left:0}.facet[open]{flex-basis:100%}.facet-panel{position:static;margin-top:6px;box-shadow:none}}
 
 /* ── Discounts in cart and checkout ── */
 .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
@@ -745,6 +757,7 @@ input[aria-invalid=true],textarea[aria-invalid=true]{border-color:var(--bad) !im
 .discount-entry input{flex:1;height:42px;text-transform:uppercase;background:var(--bg)}
 .discount-entry .btn{height:42px}
 .discount-tag{display:inline-flex;align-items:center;gap:10px;margin:10px 0 0;padding:4px 6px 4px 12px;border-radius:var(--badge-radius,999px);background:var(--accent-soft);color:var(--accent-2);font-weight:700;font-size:13px;letter-spacing:.04em}
+.discount-tags{display:flex;flex-wrap:wrap;gap:0 8px}
 .sub-lines{display:flex;flex-direction:column;gap:6px;margin-bottom:12px;font-size:15px}
 .discount-line span:last-child,.summary-discount span:last-child{color:var(--accent-2);font-weight:600}
 .free-ship{color:var(--accent-2) !important;font-weight:600}

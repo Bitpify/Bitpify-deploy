@@ -12,18 +12,22 @@ import { loadProducts, purchaseKeys, resolveKey } from '../../core/catalog';
 import { loadPolicies } from '../../core/content';
 import { renderMarkdown } from '../../core/markdown';
 import { formatRate } from '../../core/vat';
+import { formatShipDate, readBackorderDates, today } from '../../core/backorders';
 import { editReservedOrder, readAllStock, recordReturn, RETURN_REASONS, StockError, type ReturnReason } from '../../core/stock';
 import { addOrderTags, orderTagsOf, removeOrderTags } from '../../lib/orderTags';
 import { MAX_TAGS_PER_ORDER, parseOrderTags } from '../../core/orderTags';
 import { appOfShop, noRefundMessage } from '../../lib/paymentApp';
 import type { PaymentApp } from '../../core/paymentApps';
-import { canRefund, isInterruptedRefund, issueRefund, listRefunds, refundedCents, releaseInterruptedRefund, type RefundRow } from '../../lib/refunds';
-import { refundable } from '../../core/refunds';
-import { addEvent, closeOrder, getLines, getOrder, invoiceTotal, ORDER_SELECT } from '../../lib/orders';
+import { canRefund, canRefundToBalance, exchangedCents, giftContext, isInterruptedRefund, issueCardRefund, issueCreditRefund, issueRefund, listRefunds, refundedCents, refundLeft, releaseInterruptedRefund, type GiftContext, type RefundRow } from '../../lib/refunds';
+import { listReturnRows, returnedPieces } from '../../lib/exchanges';
+import { tenderOfOrder } from '../../core/ledger';
+import { owedCents, pendingChange } from '../../lib/orderEdits';
+import { addEvent, closeOrder, getLines, getOrder, invoiceTotal, ORDER_SELECT, orderValue } from '../../lib/orders';
 import { openOrders } from '../../lib/pii';
 import { chosenAmountText, fmtDate, money, parseMoney, str } from '../../lib/util';
 import { AddressBlock, Banner, Icon, PageHeader, orderAddress } from '../../views/ui';
 import { logAccess, render, who } from './common';
+import { orderDiscounts } from '../../core/discounts';
 
 /**
  * Order tools (Shopify: edit order, returns, packing slips, bulk actions).
@@ -41,13 +45,13 @@ r.get('/:id/edit', async (c) => {
   const o = await load(c);
   if (!o) return c.notFound();
   if (o.status !== 'reserved') { flash(c, 'err', 'Only order requests that haven’t been invoiced can be edited.'); return back(c, o.id); }
-  const [lines, products, stock] = await Promise.all([getLines(c.env.DB, o.id), loadProducts(c.env.DB), readAllStock(c.env.DB)]);
+  const [lines, products, stock, backorder] = await Promise.all([getLines(c.env.DB, o.id), loadProducts(c.env.DB), readAllStock(c.env.DB), readBackorderDates(c.env.DB)]);
   const inOrder = new Set(lines.map((l) => l.slug));
   const addable = products.filter((p) => p.status !== 'archived').flatMap((p) => purchaseKeys(p).flatMap((key) => {
     // A product priced in BTC can't be added while there is no BTC rate.
     const item = resolveKey(p, key);
     if (!item) return [];
-    return [{ key, label: `${p.name}${item.title ? ` — ${item.title}` : ''}`, price: item.priceCents, stock: stock[key] ?? 0, draft: p.status === 'draft' }];
+    return [{ key, label: `${p.name}${item.title ? ` — ${item.title}` : ''}`, price: item.priceCents, stock: stock[key] ?? 0, draft: p.status === 'draft', backorder: p.kind === 'physical' && backorder[key] >= today() ? backorder[key] : null }];
   })).filter((x) => !inOrder.has(x.key));
   return render(c, `Edit ${o.id}`, 'orders', (
     <form class="page-narrow" method="post" action={`/admin/orders/${o.id}/edit`}>
@@ -61,7 +65,7 @@ r.get('/:id/edit', async (c) => {
               <div class="flex-1"><div class="fw-6">{l.name}</div><div class="muted mono">{l.slug}</div></div>
               <div class="muted">{money(l.unit_price_cents)} ×</div>
               <input type="number" name={`qty_${l.slug}`} value={String(l.quantity)} min={0} max={100} style="width:80px" aria-label={`Quantity of ${l.name}`} />
-              <span class="subtle" style="min-width:110px;text-align:right">{stock[l.slug] ?? 0} more in stock</span>
+              <span class="subtle" style="min-width:110px;text-align:right">{stock[l.slug] ?? 0} more in stock{backorder[l.slug] >= today() ? ', then backorder' : ''}</span>
             </div>
           ))}
         </div>
@@ -70,7 +74,7 @@ r.get('/:id/edit', async (c) => {
             <h3 class="mb-8">Add a product</h3>
             <div class="row">
               <div class="field" style="flex:3"><label for="e-add">Product</label>
-                <select id="e-add" name="add_key"><option value="">—</option>{addable.map((x) => <option value={x.key} disabled={!x.stock}>{x.label} · {money(x.price)} · {x.stock ? `${x.stock} in stock` : 'sold out'}{x.draft ? ' · draft' : ''}</option>)}</select></div>
+                <select id="e-add" name="add_key"><option value="">—</option>{addable.map((x) => <option value={x.key} disabled={!x.stock && !x.backorder}>{x.label} · {money(x.price)} · {x.stock ? `${x.stock} in stock` : x.backorder ? `backorder, ships by ${formatShipDate(x.backorder, 'en-GB')}` : 'sold out'}{x.draft ? ' · draft' : ''}</option>)}</select></div>
               <div class="field flex-1"><label for="e-qty">Quantity</label><input id="e-qty" type="number" name="add_qty" value="1" min={1} max={100} /></div>
             </div>
           </div>
@@ -155,18 +159,29 @@ r.post('/:id/tags/remove', async (c) => {
 
 // ── Refunds (BTCPay pull payment) ───────────────────────────────────────
 export const loadRefunds = (c: Context<AppEnv>, id: string) => listRefunds(c.env.DB, id);
+export { giftContext };
 
+export const loadExchanged = (c: Context<AppEnv>, id: string) => exchangedCents(c.env.DB, id);
 /** Refunds card: what was refunded, what is left, and (owner only) a form to refund through BTCPay. */
-export const RefundsCard = ({ o, rows, owner, app }: { o: OrderView; rows: RefundRow[]; owner: boolean; app?: PaymentApp }) => {
-  if (!rows.length && !canRefund(o)) return null;
-  const left = refundable(invoiceTotal(o), refundedCents(rows));
+
+export const RefundsCard = ({ o, rows, owner, app, credit = false, gift, exchanged = 0 }: { o: OrderView; rows: RefundRow[]; owner: boolean; app?: PaymentApp; credit?: boolean; gift?: GiftContext; exchanged?: number }) => {
+  // After a change of items made the order cost less than was paid: the forms start with what is still owed.
+  const owed = owedCents(o, refundedCents(rows));
+  const start = (max: number) => ((owed ? Math.min(owed, max) : max) / 100).toFixed(2);
+  // Back to store credit: while the feature is on, and always for an order a balance paid towards.
+  const toCredit = (credit || !!o.tender_cents) && canRefundToBalance(o) && invoiceTotal(o) > 0;
+  const { total: left, bitcoin, credit: asCredit, card } = refundLeft(o, rows, gift, exchanged);
+  const toCard = !!gift?.card && !gift.card.voided && canRefundToBalance(o) && card > 0;
+  if (!rows.length && !canRefund(o) && !toCredit && !toCard) return null;
   return (
     <div class="card">
-      <div class="card-h"><h2>Refunds</h2>{left > 0 ? <span class="muted">{money(left)} left to refund</span> : <span class="badge b-ok">Refunded in full</span>}</div>
+      <div class="card-h"><h2>Refunds</h2>{left > 0 ? <span class="muted">{money(left)} left to refund</span> : <span class="badge b-ok">{exchanged ? 'Nothing left to refund' : 'Refunded in full'}</span>}</div>
+      {owed ? <p class="m-0" data-owed><b>{money(owed)}</b> is owed to the buyer since the items of this order were changed. Send it with the form below.</p> : null}
+      {exchanged ? <p class="muted m-0">{money(exchanged)} of this payment went into an exchange and can’t be refunded here.</p> : null}
       {rows.map((x) => (
         <div class="card-section mt-0">
           <div class="spread"><b>{money(x.amount_cents)}</b><span class="muted">{fmtDate(x.created_at)}</span></div>
-          <div class="muted">{x.note || 'Refund'}{x.created_by ? ` · by ${x.created_by}` : ''}</div>
+          <div class="muted">{x.note || 'Refund'}{x.method === 'credit' ? ' · to store credit' : x.method === 'gift' ? ' · to gift card' : ''}{x.created_by ? ` · by ${x.created_by}` : ''}</div>
           {x.view_link ? <div class="subtle">Claim link: <a href={x.view_link} rel="noopener noreferrer" target="_blank">open in BTCPay</a>. Approve the payout there once the buyer enters an address.</div> : null}
           {isInterruptedRefund(x) ? (
             <div class="subtle" data-refund-interrupted>
@@ -181,18 +196,41 @@ export const RefundsCard = ({ o, rows, owner, app }: { o: OrderView; rows: Refun
         </div>
       ))}
       {!rows.length ? <p class="muted m-0">No refunds yet.</p> : null}
-      {owner && canRefund(o) && left > 0 && app && !app.refunds ? <p class="subtle m-0">{noRefundMessage(app)}</p> : null}
-      {owner && canRefund(o) && left > 0 && !(app && !app.refunds) ? (
+      {owner && canRefund(o) && bitcoin > 0 && app && !app.refunds ? <p class="subtle m-0">{noRefundMessage(app)}</p> : null}
+      {owner && canRefund(o) && bitcoin > 0 && !(app && !app.refunds) ? (
         <form method="post" action={`/admin/orders/${o.id}/refund`} class="card-section">
           <div class="row">
-            <div class="field"><label for="rf-amount">Refund amount</label><input id="rf-amount" type="text" name="amount" inputmode="decimal" value={(left / 100).toFixed(2)} /></div>
+            <div class="field"><label for="rf-amount">Refund amount</label><input id="rf-amount" type="text" name="amount" inputmode="decimal" value={start(bitcoin)} /></div>
             <div class="field"><label for="rf-note">Note</label><input id="rf-note" type="text" name="note" maxlength={300} placeholder="Optional" /></div>
           </div>
           <label class="check"><input type="checkbox" name="email" value="1" checked /> Email the buyer the claim link</label>
           <button class="btn" type="submit" data-confirm={`Create a refund in BTCPay? The buyer then enters their own address, and you approve the payout in BTCPay.`}>Refund through BTCPay</button>
         </form>
       ) : null}
-      {!owner && canRefund(o) && left > 0 ? <p class="subtle m-0">Only the owner can issue refunds.</p> : null}
+      {gift?.lockedCents ? <p class="subtle m-0">This order bought gift cards: {money(gift.lockedCents)} of it can be refunded once they are voided.</p> : null}
+      {owner && toCard ? (
+        <form method="post" action={`/admin/orders/${o.id}/refund`} class="card-section">
+          <input type="hidden" name="method" value="gift" />
+          <div class="row">
+            <div class="field"><label for="rg-amount">Amount back to gift card ····{gift!.card!.last4}</label><input id="rg-amount" type="text" name="amount" inputmode="decimal" value={start(card)} /></div>
+            <div class="field"><label for="rg-note">Note</label><input id="rg-note" type="text" name="note" maxlength={300} placeholder="Optional" /></div>
+          </div>
+          <label class="check"><input type="checkbox" name="email" value="1" checked /> Email the buyer about it</label>
+          <button class="btn" type="submit" data-confirm="Put this back on the gift card that paid?">Refund to gift card</button>
+        </form>
+      ) : null}
+      {owner && toCredit && asCredit > 0 ? (
+        <form method="post" action={`/admin/orders/${o.id}/refund`} class="card-section">
+          <input type="hidden" name="method" value="credit" />
+          <div class="row">
+            <div class="field"><label for="rc-amount">Amount to store credit</label><input id="rc-amount" type="text" name="amount" inputmode="decimal" value={start(asCredit)} /></div>
+            <div class="field"><label for="rc-note">Note</label><input id="rc-note" type="text" name="note" maxlength={300} placeholder="Optional" /></div>
+          </div>
+          <label class="check"><input type="checkbox" name="email" value="1" checked /> Email the buyer about the credit</label>
+          <button class="btn" type="submit" data-confirm="Add this to the customer’s store credit? It is not sent in bitcoin.">Refund to store credit</button>
+        </form>
+      ) : null}
+      {!owner && (canRefund(o) || toCredit || toCard) && left > 0 ? <p class="subtle m-0">Only the owner can issue refunds.</p> : null}
     </div>
   );
 };
@@ -201,8 +239,13 @@ r.post('/:id/refund', async (c) => {
   const o = await load(c);
   if (!o) return c.notFound();
   const b = await c.req.parseBody();
-  const res = await issueRefund(c.env, c.var.settings, o, { cents: parseMoney(b.amount), note: str(b.note, 300), by: who(c), emailBuyer: !!b.email });
+  const opts = { cents: parseMoney(b.amount), note: str(b.note, 300), by: who(c), emailBuyer: !!b.email };
+  const method = str(b.method, 10);
+  const res = method === 'credit' ? await issueCreditRefund(c.env, c.var.settings, o, opts)
+    : method === 'gift' ? await issueCardRefund(c.env, c.var.settings, o, opts) : await issueRefund(c.env, c.var.settings, o, opts);
   if (!res.ok) flash(c, 'err', res.error);
+  else if (method === 'credit') flash(c, 'ok', `${money(res.cents)} added to the customer’s store credit${res.emailed ? ' and the buyer was emailed' : ''}.`);
+  else if (method === 'gift') flash(c, 'ok', `${money(res.cents)} put back on the gift card${res.emailed ? ' and the buyer was emailed' : ''}.`);
   else flash(c, 'ok', `Refund of ${money(res.cents)} created in BTCPay${res.emailed ? ' and the buyer was emailed' : ''}. Approve the payout there once the buyer enters an address.`);
   return back(c, o.id);
 });
@@ -222,15 +265,13 @@ r.post('/:id/refunds/:rid/release', async (c) => {
 });
 
 // ── Returns ─────────────────────────────────────────────────────────────
-type ReturnRow = { id: number; lines: string; reason: ReturnReason; note: string; restocked: number; refund_cents: number; author: string; created_at: number };
-export async function loadReturns(c: Context<AppEnv>, id: string): Promise<ReturnRow[]> {
-  return (await c.env.DB.prepare('SELECT * FROM order_returns WHERE order_id = ?1 ORDER BY created_at').bind(id).all<ReturnRow>()).results ?? [];
-}
+type ReturnRow = Awaited<ReturnType<typeof listReturnRows>>[number] & { reason: ReturnReason; note: string; refund_cents: number; author: string; created_at: number };
+export const loadReturns = async (c: Context<AppEnv>, id: string) => (await listReturnRows(c.env.DB, id)) as ReturnRow[];
 
 /** Returns card on the order page. */
-export type ReturnRequestRow = { id: number; reason: string; note: string; status: string; created_at: number };
+export type ReturnRequestRow = { id: number; reason: string; note: string; status: string; want: string; created_at: number };
 export const loadReturnRequests = async (c: Context<AppEnv>, id: string) =>
-  (await c.env.DB.prepare('SELECT id, reason, note, status, created_at FROM return_requests WHERE order_id = ?1 ORDER BY created_at').bind(id).all<ReturnRequestRow>()).results ?? [];
+  (await c.env.DB.prepare('SELECT id, reason, note, status, want, created_at FROM return_requests WHERE order_id = ?1 ORDER BY created_at').bind(id).all<ReturnRequestRow>()).results ?? [];
 
 export const ReturnsCard = ({ o, rows, lines, requests = [] }: { o: OrderView; rows: ReturnRow[]; lines: OrderLine[]; requests?: ReturnRequestRow[] }) => {
   if (!rows.length && !requests.length && o.status !== 'paid' && o.status !== 'shipped') return null;
@@ -238,23 +279,38 @@ export const ReturnsCard = ({ o, rows, lines, requests = [] }: { o: OrderView; r
   const name = new Map(lines.map((l) => [l.slug, l.name]));
   return (
     <div class="card">
-      <div class="card-h"><h2>Returns</h2>{o.status === 'paid' || o.status === 'shipped' ? <a class="btn" href={`/admin/orders/${o.id}/return`}>Record a return</a> : null}</div>
+      <div class="card-h"><h2>Returns</h2><div class="hstack">
+        {o.status === 'shipped' ? <a class="btn" href={`/admin/orders/${o.id}/exchange`}>Exchange</a> : null}
+        {o.status === 'paid' || o.status === 'shipped' ? <a class="btn" href={`/admin/orders/${o.id}/return`}>Record a return</a> : null}
+      </div></div>
       {open.map((x) => (
-        <Banner tone="info" title="Return requested by the buyer.">
+        <Banner tone="info" title={x.want === 'exchange' ? 'Exchange requested by the buyer.' : 'Return requested by the buyer.'}>
           {fmtDate(x.created_at)} · 
           {RETURN_REASONS[x.reason as ReturnReason] ?? x.reason}{x.note ? <> · <q>{x.note}</q></> : null}
-          <form method="post" action={`/admin/orders/${o.id}/return-requests/${x.id}/close`} class="mt-8"><button class="btn" type="submit">Mark as handled</button></form>
+          <div class="hstack mt-8">
+            {o.status === 'shipped' ? <a class="btn" href={`/admin/orders/${o.id}/exchange`}>Set up an exchange</a> : null}
+            <form class="inline" method="post" action={`/admin/orders/${o.id}/return-requests/${x.id}/close`}><button class="btn" type="submit">Mark as handled</button></form>
+          </div>
         </Banner>
       ))}
       {rows.length ? rows.map((x) => (
         <div class="card-section mt-0">
           <div class="spread"><b>{(JSON.parse(x.lines) as { slug: string; quantity: number }[]).map((l) => `${l.quantity}× ${name.get(l.slug) ?? l.slug}`).join(', ')}</b><span class="muted">{fmtDate(x.created_at)}</span></div>
           <div class="muted">{RETURN_REASONS[x.reason]}{x.note ? ` · ${x.note}` : ''}</div>
+          {x.exchange_order_id ? <div>Exchange · replacement order <a class="mono" href={`/admin/orders/${x.exchange_order_id}`}>{x.exchange_order_id}</a></div> : null}
           <div class="hstack" style="margin-top:4px">
-            <span class={`badge ${x.restocked ? 'b-ok' : ''}`}>{x.restocked ? 'Restocked' : 'Not restocked'}</span>
-            <span class="badge">{x.refund_cents ? `Refund ${money(x.refund_cents)}` : 'No refund'}</span>
+            {x.exchange_order_id && x.void ? <span class="badge b-bad">Exchange cancelled</span> : null}
+            {x.exchange_order_id && x.replacement_status === 'awaiting_payment' ? <span class="badge b-warn">Waiting for payment of the difference</span> : null}
+            <span class={`badge ${x.restocked ? 'b-ok' : ''}`}>{x.restocked ? 'Restocked' : x.exchange_order_id && x.received_at == null ? 'Items not received' : 'Not restocked'}</span>
+            <span class="badge">{x.refund_cents ? `${x.exchange_order_id ? 'Difference to refund' : 'Refund'} ${money(x.refund_cents)}` : 'No refund'}</span>
             {x.author ? <span class="subtle">by {x.author}</span> : null}
           </div>
+          {x.exchange_order_id && x.received_at == null && !x.void ? (
+            <form method="post" action={`/admin/orders/${o.id}/exchange/${x.id}/receive`} class="hstack mt-8">
+              <label class="check"><input type="checkbox" name="restock" value="1" checked /> Put them back in stock</label>
+              <button class="btn" type="submit">Items received</button>
+            </form>
+          ) : null}
         </div>
       )) : <p class="muted m-0">No returns.</p>}
     </div>
@@ -265,9 +321,9 @@ r.get('/:id/return', async (c) => {
   const o = await load(c);
   if (!o) return c.notFound();
   if (o.status !== 'paid' && o.status !== 'shipped') { flash(c, 'err', 'Returns are recorded on paid or shipped orders.'); return back(c, o.id); }
+  if (await pendingChange(c.env.DB, o.id)) { flash(c, 'err', 'A change to this order is waiting for payment. Cancel it first.'); return back(c, o.id); }
   const [lines, rows] = await Promise.all([getLines(c.env.DB, o.id), loadReturns(c, o.id)]);
-  const returned = new Map<string, number>();
-  for (const x of rows) for (const l of JSON.parse(x.lines) as { slug: string; quantity: number }[]) returned.set(l.slug, (returned.get(l.slug) ?? 0) + l.quantity);
+  const returned = returnedPieces(rows);
   return render(c, `Return ${o.id}`, 'orders', (
     <form class="page-narrow" method="post" action={`/admin/orders/${o.id}/return`}>
       <PageHeader title="Record a return" back={`/admin/orders/${o.id}`} sub={o.id} />
@@ -301,6 +357,7 @@ r.post('/:id/return', async (c) => {
   const o = await load(c);
   if (!o) return c.notFound();
   const b = await c.req.parseBody();
+  if (await pendingChange(c.env.DB, o.id)) { flash(c, 'err', 'A change to this order is waiting for payment. Cancel it first.'); return back(c, o.id); }
   const lines = await getLines(c.env.DB, o.id);
   const refund = parseMoney(b.refund) ?? -1;
   if (refund < 0 || refund > invoiceTotal(o)) { flash(c, 'err', `Enter a refund between 0 and ${money(invoiceTotal(o))}.`); return c.redirect(`/admin/orders/${o.id}/return`, 303); }
@@ -338,9 +395,14 @@ td{padding:8px 4px;border-bottom:1px solid #eee;vertical-align:top}.num{text-ali
 
 type Doc = 'slip' | 'invoice';
 
-const PrintDoc = ({ o, lines, doc, store, url, contact, seller }: { o: OrderView; lines: OrderLine[]; doc: Doc; store: string; url: string; contact: string; seller: string }) => {
+type Tender = Awaited<ReturnType<typeof tenderOfOrder>>;
+
+const PrintDoc = ({ o, lines, tender, doc, store, url, contact, seller }: { o: OrderView; lines: OrderLine[]; tender: Tender; doc: Doc; store: string; url: string; contact: string; seller: string }) => {
   const a = orderAddress(o);
   const pieces = lines.reduce((n, l) => n + l.quantity, 0);
+  const used = [tender.giftCents ? 'gift card' : '', tender.creditCents ? 'store credit' : ''].filter(Boolean).join(' and ');
+  const inBitcoin = Math.max(0, invoiceTotal(o) - tender.giftCents - tender.creditCents);
+  const paid = o.status === 'paid' || o.status === 'shipped';
   return (
     <section class="doc">
       <div class="head">
@@ -358,29 +420,35 @@ const PrintDoc = ({ o, lines, doc, store, url, contact, seller }: { o: OrderView
       <table>
         <thead><tr>{doc === 'slip' ? <th style="width:28px"></th> : null}<th>Item</th><th>SKU</th><th class="num">Qty</th>{doc === 'invoice' ? <><th class="num">Price</th><th class="num">Total</th></> : null}</tr></thead>
         <tbody>{lines.map((l) => (
-          <tr>{doc === 'slip' ? <td><span class="tick" /></td> : null}<td>{l.name}{doc === 'invoice' && chosenAmountText(l) ? <div class="muted">Buyer's price: {chosenAmountText(l)} each</div> : null}</td><td class="mono">{l.sku || '—'}</td><td class="num">{l.quantity}</td>
+          <tr>{doc === 'slip' ? <td><span class="tick" /></td> : null}<td>{l.name}{doc === 'invoice' && chosenAmountText(l) ? <div class="muted">Buyer's price: {chosenAmountText(l)} each</div> : null}{l.backorder_qty && l.backorder_date ? <div class="muted">Backorder: {l.backorder_qty}, ships by {formatShipDate(l.backorder_date, 'en-GB')}</div> : null}
+            {/* A bundle: what to pick for this line, as ordered. */}
+            {l.components?.map((x) => <div class="muted">{x.quantity * l.quantity} × {x.name}</div>)}</td><td class="mono">{l.sku || '—'}</td><td class="num">{l.quantity}</td>
             {doc === 'invoice' ? <><td class="num">{money(l.unit_price_cents)}</td><td class="num">{money(l.line_cents)}</td></> : null}</tr>
         ))}</tbody>
       </table>
       {doc === 'invoice' ? (
         <table class="totals"><tbody>
           <tr><td>Subtotal</td><td class="num">{money(o.subtotal_cents ?? o.total_cents)}</td></tr>
-          {o.discount_cents ? <tr><td>Discount{o.discount_title ? ` (${o.discount_title})` : ''}</td><td class="num">−{money(o.discount_cents)}</td></tr> : null}
+          {orderDiscounts(o).map((d) => <tr><td>Discount{d.title ? ` (${d.title})` : ''}</td><td class="num">{d.freeShipping ? 'Free shipping' : `−${money(d.amountCents)}`}</td></tr>)}
           {o.tip_cents ? <tr><td>Tip</td><td class="num">{money(o.tip_cents)}</td></tr> : null}
           <tr><td>Shipping{o.shipping_rate ? ` (${o.shipping_rate})` : ''}</td><td class="num">{o.shipping_cents != null ? money(o.shipping_cents) : 'not quoted yet'}</td></tr>
           {o.vat_rate_bps ? (o.vat_mode === 'exclusive'
             ? <tr><td>VAT ({formatRate(o.vat_rate_bps)}), added at checkout</td><td class="num">{money(o.vat_cents ?? 0)}</td></tr>
             : <>
-              <tr><td>Net excl. VAT{o.tip_cents ? ' and tip' : ''}</td><td class="num">{money(invoiceTotal(o) - (o.vat_cents ?? 0) - (o.tip_cents ?? 0))}</td></tr>
+              <tr><td>Net excl. VAT{o.tip_cents ? ' and tip' : ''}</td><td class="num">{money(orderValue(o) - (o.vat_cents ?? 0) - (o.tip_cents ?? 0))}</td></tr>
               <tr><td>VAT included ({formatRate(o.vat_rate_bps)})</td><td class="num">{money(o.vat_cents ?? 0)}</td></tr>
             </>
           ) : null}
-          <tr class="grand"><td>Total</td><td class="num">{money(invoiceTotal(o))}</td></tr>
+          <tr class="grand"><td>Total</td><td class="num">{money(orderValue(o))}</td></tr>
+          {orderValue(o) !== invoiceTotal(o) ? <tr><td>Paid</td><td class="num">{money(invoiceTotal(o))}</td></tr> : null}
+          {tender.giftCents ? <tr><td>Gift card</td><td class="num">−{money(tender.giftCents)}</td></tr> : null}
+          {tender.creditCents ? <tr><td>Store credit</td><td class="num">−{money(tender.creditCents)}</td></tr> : null}
+          {used ? <tr class="grand"><td>{paid ? 'Paid in bitcoin' : 'To pay in bitcoin'}</td><td class="num">{money(inBitcoin)}</td></tr> : null}
         </tbody></table>
       ) : <p><b>{pieces}</b> item{pieces === 1 ? '' : 's'} in this parcel.</p>}
       {doc === 'slip' && o.buyer_note ? <><h2>Buyer note</h2><div class="note">{o.buyer_note}</div></> : null}
       <div class="foot">{doc === 'invoice'
-        ? <>Paid in bitcoin, on-chain{o.btcpay_invoice_id ? <> · BTCPay invoice <span class="mono">{o.btcpay_invoice_id}</span></> : null}. {o.status === 'paid' || o.status === 'shipped' ? '' : 'Not paid yet. '}Questions: {contact}</>
+        ? <>{used && !inBitcoin ? `Paid in full by ${used}` : <>Paid {used ? `by ${used} and ` : ''}in bitcoin, on-chain{o.btcpay_invoice_id ? <> · BTCPay invoice <span class="mono">{o.btcpay_invoice_id}</span></> : null}</>}. {paid ? '' : 'Not paid yet. '}Questions: {contact}</>
         : <>Thank you for your order. Questions: {contact}</>}</div>
     </section>
   );
@@ -393,7 +461,7 @@ r.get('/print', async (c) => {
   const { results } = await c.env.DB.prepare(`${ORDER_SELECT} WHERE o.id IN (${ids.map((_, i) => `?${i + 1}`).join(',')}) ORDER BY o.created_at`).bind(...ids).all<OrderView>();
   if (!results.length) return c.notFound();
   await openOrders(results);
-  const all = await Promise.all(results.map(async (o) => ({ o, lines: await getLines(c.env.DB, o.id) })));
+  const all = await Promise.all(results.map(async (o) => ({ o, lines: await getLines(c.env.DB, o.id), tender: await tenderOfOrder(c.env.DB, o.id) })));
   await logAccess(c, doc === 'slip' ? 'Printed packing slips' : 'Printed invoices', results.map((o) => o.id).join(', '));
   const s = c.var.settings;
   const contactPolicy = (await loadPolicies(c.env.DB)).find((p) => p.kind === 'contact')?.body.trim() ?? '';
@@ -405,7 +473,7 @@ r.get('/print', async (c) => {
       <head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><meta name="robots" content="noindex" /><title>{title}</title><link rel="icon" href={BITPIFY_FAVICON} /><style>{raw(PRINT_CSS)}</style></head>
       <body>
         <div class="bar"><a href={results.length === 1 ? `/admin/orders/${results[0].id}` : '/admin/orders'}>Back</a><button type="button" data-print>Print</button></div>
-        {all.map(({ o, lines }) => <PrintDoc o={o} lines={lines} doc={doc} store={s.store_name} url={url} contact={s.contact_email} seller={seller} />)}
+        {all.map(({ o, lines, tender }) => <PrintDoc o={o} lines={lines} tender={tender} doc={doc} store={s.store_name} url={url} contact={s.contact_email} seller={seller} />)}
         <script src="/js/admin.js" defer></script>
       </body>
     </html>

@@ -5,6 +5,7 @@ import { keySlugSql } from "./catalog.ts";
 import type { D1Database } from "@cloudflare/workers-types";
 import { receiptTokenMatches } from "./receipt.ts";
 import { isOrderId } from "./stock.ts";
+import { parseOrderDiscounts } from "./discounts.ts";
 import { formatRate } from "./vat.ts";
 
 export type OrderSummaryLine = {
@@ -25,7 +26,11 @@ export type OrderSummary = {
   discountCents: number;
   /** A tip at checkout (core/pwyw.ts); 0 for none. */
   tipCents: number;
+  /** Paid with store credit; only present when some was used. */
+  tenderCents?: number;
   discountTitle: string | null;
+  /** One row per discount; absent on orders from before they were kept. */
+  discounts?: { title: string; amountCents: number; freeShipping: boolean }[];
   /** The VAT this order carries (tax-inclusive prices), when its country has a rate. */
   tax: { rate: string; vatCents: number; added: boolean } | null;
   lines: OrderSummaryLine[];
@@ -46,7 +51,9 @@ type SummaryRow = {
   total_cents: number;
   discount_cents: number | null;
   discount_title: string | null;
+  discount_lines: string | null;
   tip_cents: number | null;
+  tender_cents?: number;
   vat_rate_bps: number | null;
   vat_cents: number | null;
   vat_mode: string | null;
@@ -59,6 +66,8 @@ type LineRow = {
   quantity: number;
   line_cents: number;
   name: string | null;
+  backorder_qty: number;
+  backorder_date: string | null;
 };
 
 function summaryResponse(status: number, body: unknown): Response {
@@ -92,13 +101,13 @@ export async function readOrderSummary(db: D1Database | null, id: string, token:
   try {
     row = await db
       .prepare(
-        `SELECT id, status, created_at, currency, total_cents, discount_cents, discount_title, tip_cents, vat_rate_bps, vat_cents, vat_mode, receipt_sha256, receipt_expires_at
+        `SELECT id, status, created_at, currency, total_cents, discount_cents, discount_title, discount_lines, tip_cents, tender_cents, vat_rate_bps, vat_cents, vat_mode, receipt_sha256, receipt_expires_at
          FROM orders WHERE id = ?1`,
       )
       .bind(id)
       .first<SummaryRow>();
     const lines = await db
-      .prepare(`SELECT l.slug, l.quantity, l.line_cents, CASE WHEN l.variant_title IS NOT NULL THEN p.name || ' — ' || l.variant_title ELSE p.name END AS name
+      .prepare(`SELECT l.slug, l.quantity, l.line_cents, l.backorder_qty, l.backorder_date, CASE WHEN l.variant_title IS NOT NULL THEN p.name || ' — ' || l.variant_title ELSE p.name END AS name
                 FROM order_lines l LEFT JOIN products p ON p.slug = ${keySlugSql('l.slug')} WHERE l.order_id = ?1 ORDER BY l.slug`)
       .bind(id)
       .all<LineRow>();
@@ -121,7 +130,10 @@ export async function readOrderSummary(db: D1Database | null, id: string, token:
     totalCents: row.total_cents,
     discountCents: row.discount_cents ?? 0,
     discountTitle: row.discount_title ?? null,
+    ...(parseOrderDiscounts(row.discount_lines) ? { discounts: parseOrderDiscounts(row.discount_lines)!.map(({ title, amountCents, freeShipping }) => ({ title, amountCents, freeShipping })) } : {}),
     tipCents: row.tip_cents ?? 0,
+    // Only when a balance paid towards the order.
+    ...(row.tender_cents ? { tenderCents: row.tender_cents } : {}),
     tax: row.vat_rate_bps
       ? { rate: formatRate(row.vat_rate_bps), vatCents: row.vat_cents ?? 0, added: row.vat_mode === 'exclusive' }
       : null,
@@ -130,6 +142,7 @@ export async function readOrderSummary(db: D1Database | null, id: string, token:
       name: line.name ?? line.slug,
       qty: line.quantity,
       lineCents: line.line_cents,
+      ...(line.backorder_qty && line.backorder_date ? { backorderQty: line.backorder_qty, backorderDate: line.backorder_date } : {}),
     })),
   };
   return summaryResponse(200, summary);

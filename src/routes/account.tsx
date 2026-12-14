@@ -2,6 +2,7 @@
 // Copyright (C) 2026 MrCryptHODL, trading as Bitpify.com, and the Bitpify contributors.
 
 /** @jsxImportSource hono/jsx */
+import { exchangeLinks } from '../lib/exchanges';
 import { Hono } from 'hono';
 import { raw } from 'hono/html';
 import type { Context } from 'hono';
@@ -16,6 +17,8 @@ import { hashPassword, newId, verifyPassword, DUMMY_HASH, needsRehash } from '..
 import { emailChangeEmail, loginCodeEmail, resetEmail, sendMail, verifyEmail, accountExistsEmail, securityNoticeEmail } from '../lib/mail';
 import { subscribe, subscriberStatus, unsubscribe } from '../lib/newsletter';
 import { addEvent, checkOrderToken, erasePii, getLines, getOrder, invoiceTotal, ORDER_SELECT, refreshFromBtcpay } from '../lib/orders';
+import { changeView, owedCents, refreshChange } from '../lib/orderEdits';
+import { listRefunds, refundedCents } from '../lib/refunds';
 import { maybeRefreshTracking } from '../lib/tracking';
 import { fmtDate, isEmail, money, now, publicUrl, str } from '../lib/util';
 import { addInterval } from '../core/subscriptions';
@@ -25,10 +28,13 @@ import { listShipments } from '../core/shipments';
 import { OrderStatusView } from '../views/order-status';
 import { pickupFor } from '../lib/pickup';
 import { digitalBlock, serveDownload } from '../lib/digital';
+import { closeStatements, creditAccount, entriesOf } from '../core/ledger';
+import { creditBalance, creditOn } from '../lib/credit';
 import { eraseReviewsOf, reviewLinks, reviewsOn } from '../lib/reviews';
 import { eidx, openAddress, openOrders, openRow, sealAddress, sealCustomer, sealRow } from '../lib/pii';
 import { DEFAULT_COUNTRY, PHONE_POLICY, shopLink, STORE_NAME } from '../core/store';
 import { loadProducts, readAllStock } from '../lib/site';
+import { readBackorderDates, today } from '../core/backorders';
 import { LIMITS } from '../core/orderLimits';
 import { beginTotp, confirmTotp, groupSecret, hasTotp, issueRecoveryCodes, otpauthUri, pendingTotpSecret, recoveryLeft, removeTotp, useRecoveryCode, verifyTotpLogin } from '../lib/totp';
 import { qrSvg } from '../lib/qr';
@@ -37,6 +43,7 @@ import { BREACHED_MESSAGE, passwordBreached } from '../lib/pwned';
 import { act, cancelForCustomer, openSubPii, payRenewal, schedule, withItems, type SubAction, type Subscription } from '../lib/subscriptions';
 import { SubBadge } from '../views/subscriptions';
 import { t, tj } from '../i18n/index.ts';
+import { orderDiscounts } from '../core/discounts';
 
 const acc = new Hono<AppEnv>();
 
@@ -55,6 +62,7 @@ const AccountShell = (p: { active: string; c: Context<AppEnv>; children: any }) 
     ['profile', '/account/profile', 'Profile & security'],
     ['newsletter', '/account/newsletter', 'Newsletter'],
   ];
+  if (creditOn(p.c.var.settings)) items.splice(1, 0, ['credit', '/account/credit', 'Store credit']);
   return (
     <div class="acc">
       <aside>
@@ -515,14 +523,15 @@ acc.post('/account/reset/:token', async (c) => {
 
 /** Lines of an earlier order that can still be bought: product live, variant exists, in stock. The cart re-checks everything and the server re-prices at checkout. */
 async function buyAgainLines(db: D1Database, orderId: string) {
-  const [lines, products, stock] = await Promise.all([getLines(db, orderId), loadProducts(db, { status: 'active' }), readAllStock(db)]);
+  const [lines, products, stock, backorder] = await Promise.all([getLines(db, orderId), loadProducts(db, { status: 'active' }), readAllStock(db), readBackorderDates(db)]);
   const live = new Set(products.flatMap((p) => (p.variants.length ? p.variants.map((v) => v.key) : [p.slug])));
   const add: { key: string; qty: number }[] = [];
   let skipped = 0;
   for (const l of lines) {
+    const onBackorder = backorder[l.slug] >= today();
     const left = stock[l.slug];
-    if (!live.has(l.slug) || left === 0) { skipped++; continue; }
-    add.push({ key: l.slug, qty: Math.min(l.quantity, LIMITS.maxPerPiece, left ?? LIMITS.maxPerPiece) });
+    if (!live.has(l.slug) || (left === 0 && !onBackorder)) { skipped++; continue; }
+    add.push({ key: l.slug, qty: Math.min(l.quantity, LIMITS.maxPerPiece, onBackorder ? LIMITS.maxPerPiece : left ?? LIMITS.maxPerPiece) });
   }
   return { add, skipped };
 }
@@ -597,6 +606,8 @@ acc.get('/account/orders/:id', requireCustomer, async (c) => {
   let o = await getOrder(c.env.DB, c.req.param('id'));
   if (!o || !ownsOrder(o, cu)) return c.notFound();
   o = await refreshFromBtcpay(c.env, c.var.settings, o);
+  const extra = await orderChange(c, o.id);
+  o = (await getOrder(c.env.DB, o.id))!;
   o = await maybeRefreshTracking(c.env, o);
   const again = await buyAgainLines(c.env.DB, o.id);
   return page(c, t('Order {id}', { id: o.id }), (
@@ -608,8 +619,8 @@ acc.get('/account/orders/:id', requireCustomer, async (c) => {
           {again.skipped ? <span class="muted" style="margin-left:10px">{again.skipped === 1 ? t('1 item is no longer available and will be left out.') : t('{n} items are no longer available and will be left out.', { n: again.skipped })}</span> : null}
         </div>
       ) : null}
-      <div style="margin-top:10px"><OrderStatusView o={o} lines={await getLines(c.env.DB, o.id)} s={c.var.settings} parcels={await listShipments(c.env.DB, o.id)} digital={await digitalBlock(c.env, o.id, 'owner')} reviewLinks={await orderReviewLinks(c, o)} pickup={await pickupFor(c.env.DB, o)} full /></div>
-      {o.status === 'shipped' && o.delivery !== 'digital' && (o.shipping_kind !== 'pickup' || o.delivered_at) ? await ReturnRequest(c, o.id) : null}
+      <div style="margin-top:10px"><OrderStatusView o={o} lines={await getLines(c.env.DB, o.id)} s={c.var.settings} parcels={await listShipments(c.env.DB, o.id)} digital={await digitalBlock(c.env, o.id, 'owner')} reviewLinks={await orderReviewLinks(c, o)} pickup={await pickupFor(c.env.DB, o)} exchange={await exchangeLinks(c.env.DB, o.id)} change={extra.change} owed={owedCents(o, refundedCents(await listRefunds(c.env.DB, o.id)))} full /></div>
+      {o.status === 'shipped' && o.delivery !== 'digital' && (o.shipping_kind !== 'pickup' || o.delivered_at) ? await ReturnRequest(c, o.id, creditOn(c.var.settings) || !!o.tender_cents) : null}
     </AccountShell>
   ), { heading: t('My account') });
 });
@@ -618,17 +629,18 @@ acc.get('/account/orders/:id', requireCustomer, async (c) => {
 // The shopper asks; staff decide, record the return and refund in the admin. One open request per order.
 const REQUEST_REASONS: [string, string][] = [['damaged', 'It arrived damaged'], ['wrong_item', 'I received the wrong item'], ['not_as_described', 'It is not as described'], ['changed_mind', 'I changed my mind'], ['other', 'Something else']];
 
-async function ReturnRequest(c: Context<AppEnv>, orderId: string) {
-  const open = await c.env.DB.prepare("SELECT reason, created_at FROM return_requests WHERE order_id = ?1 AND status = 'open'").bind(orderId).first<{ reason: string; created_at: number }>();
-  if (open) return <div class="card" style="margin-top:16px"><h2 style="margin-top:0">{t('Return requested')}</h2><p class="muted m-0">{t('You asked on {date}. The shop will reply by email.', { date: fmtDate(open.created_at, false) })}</p></div>;
+async function ReturnRequest(c: Context<AppEnv>, orderId: string, credit: boolean) {
+  const open = await c.env.DB.prepare("SELECT want, created_at FROM return_requests WHERE order_id = ?1 AND status = 'open'").bind(orderId).first<{ want: string; created_at: number }>();
+  if (open) return <div class="card" style="margin-top:16px"><h2 style="margin-top:0">{open.want === 'exchange' ? t('Exchange requested') : t('Return requested')}</h2><p class="muted m-0">{t('You asked on {date}. The shop will reply by email.', { date: fmtDate(open.created_at, false) })}</p></div>;
   return (
     <details class="card" style="margin-top:16px">
       <summary class="fw-6" style="cursor:pointer">{t('Request a return')}</summary>
       <form method="post" action={`/account/orders/${orderId}/return`} style="margin-top:12px">
         <div class="field"><label for="rr-reason">{t('Reason')}</label><select id="rr-reason" name="reason" required>{REQUEST_REASONS.map(([v, l]) => <option value={v}>{t(l)}</option>)}</select></div>
-        <div class="field"><label for="rr-note">{t('Details (optional)')}</label><textarea id="rr-note" name="note" rows={3} maxlength={500}></textarea></div>
+        <div class="field"><label for="rr-want">{t('What would you like?')}</label><select id="rr-want" name="want"><option value="refund">{t('A refund')}</option><option value="exchange">{t('An exchange')}</option></select></div>
+        <div class="field"><label for="rr-note">{t('Details (optional)')}</label><textarea id="rr-note" name="note" rows={3} maxlength={500}></textarea><p class="hint">{t('For an exchange, say which item, size or colour you want instead.')}</p></div>
         <button class="btn btn-primary" type="submit">{t('Send request')}</button>
-        <p class="hint">{t('The shop reviews it and replies by email. Refunds are paid back in bitcoin.')}</p>
+        <p class="hint">{credit ? t('The shop reviews it and replies by email. Refunds are paid back in bitcoin or as store credit.') : t('The shop reviews it and replies by email. Refunds are paid back in bitcoin.')}</p>
       </form>
     </details>
   );
@@ -645,17 +657,24 @@ acc.post('/account/orders/:id/return', requireCustomer, async (c) => {
   const reason = REQUEST_REASONS.find(([v]) => v === f.reason)?.[0];
   if (!reason) { flash(c, 'err', t('Pick a reason.')); return c.redirect(back, 303); }
   const note = str(f.note, 500);
+  const want = f.want === 'exchange' ? 'exchange' : 'refund';
   await recordFailure(c, 'returnreq', cu.id);
   const r = await c.env.DB.prepare(
-    "INSERT INTO return_requests(order_id, customer_id, reason, note, created_at) SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (SELECT 1 FROM return_requests WHERE order_id = ?1 AND status = 'open')",
-  ).bind(o.id, cu.id, reason, note, now()).run();
+    "INSERT INTO return_requests(order_id, customer_id, reason, note, created_at, want) SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE NOT EXISTS (SELECT 1 FROM return_requests WHERE order_id = ?1 AND status = 'open')",
+  ).bind(o.id, cu.id, reason, note, now(), want).run();
   if (r.meta.changes) {
-    await addEvent(c.env.DB, o.id, 'return', `The buyer asked for a return: ${REQUEST_REASONS.find(([v]) => v === reason)![1].toLowerCase()}`);
-    try { await notifyOwner(c.env, { title: `↩️ Return requested: ${o.id}`, body: REQUEST_REASONS.find(([v]) => v === reason)![1] }, { ctx: c.executionCtx }); } catch { /* no ctx in tests */ }
+    await addEvent(c.env.DB, o.id, 'return', `The buyer asked for ${want === 'exchange' ? 'an exchange' : 'a return'}: ${REQUEST_REASONS.find(([v]) => v === reason)![1].toLowerCase()}`);
+    try { await notifyOwner(c.env, { title: `↩️ ${want === 'exchange' ? 'Exchange' : 'Return'} requested: ${o.id}`, body: REQUEST_REASONS.find(([v]) => v === reason)![1] }, { ctx: c.executionCtx }); } catch { /* no ctx in tests */ }
   }
   flash(c, 'ok', t('Return requested. The shop will reply by email.'));
   return c.redirect(back, 303);
 });
+
+/** A change of items waiting for the buyer's payment (lib/orderEdits.ts), its invoice re-read first. */
+async function orderChange(c: Context<AppEnv>, orderId: string) {
+  await refreshChange(c.env, c.var.settings, orderId);
+  return { change: await changeView(c.env.DB, orderId) };
+}
 
 /** Signed review links for a delivered order, while reviews are on (lib/reviews.ts). */
 const orderReviewLinks = async (c: Context<AppEnv>, o: { id: string; status: string; delivered_at: number | null }) =>
@@ -671,12 +690,14 @@ acc.get('/account/order/:id', async (c) => {
   let o = await getOrder(c.env.DB, id);
   if (!o) return c.notFound();
   o = await refreshFromBtcpay(c.env, c.var.settings, o);
+  const extra = await orderChange(c, o.id);
+  o = (await getOrder(c.env.DB, o.id))!;
   o = await maybeRefreshTracking(c.env, o);
   c.header('referrer-policy', 'no-referrer');
   const cu = c.var.customer;
   return page(c, t('Order {id}', { id: o.id }), (
     <div class="page">
-      <OrderStatusView o={o} lines={await getLines(c.env.DB, o.id)} s={c.var.settings} parcels={await listShipments(c.env.DB, o.id)} digital={await digitalBlock(c.env, o.id, 'guest')} reviewLinks={await orderReviewLinks(c, o)} pickup={await pickupFor(c.env.DB, o)} />
+      <OrderStatusView o={o} lines={await getLines(c.env.DB, o.id)} s={c.var.settings} parcels={await listShipments(c.env.DB, o.id)} digital={await digitalBlock(c.env, o.id, 'guest')} reviewLinks={await orderReviewLinks(c, o)} pickup={await pickupFor(c.env.DB, o)} exchange={await exchangeLinks(c.env.DB, o.id)} change={extra.change} owed={owedCents(o, refundedCents(await listRefunds(c.env.DB, o.id)))} />
       {!cu && !o.pii_erased_at ? (
         <div class="card" style="margin-top:16px">
           <div class="spread">
@@ -788,6 +809,7 @@ acc.get('/account/profile', requireCustomer, async (c) => {
   const cu = c.var.customer!;
   const totpOn = await hasTotp(c.env.DB, cu.id, 'customer');
   const codesLeft = totpOn ? await recoveryLeft(c.env.DB, cu.id, 'customer') : 0;
+  const credit = await creditBalance(c.env.DB, cu.id);
   return page(c, t('Profile'), (
     <AccountShell active="profile" c={c}>
       <h1 style="margin-bottom:14px">{t('Profile & security')}</h1>
@@ -850,6 +872,7 @@ acc.get('/account/profile', requireCustomer, async (c) => {
       <form method="post" action="/account/delete" class="card" data-confirm={t('Delete your account? Saved addresses are removed and subscriptions are cancelled. Finished orders lose your name, address and email now; orders still on their way keep them until delivery, then they are erased too.')}>
         <h2 style="margin-bottom:6px">{t('Delete account')}</h2>
         <p class="muted">{t('Removes your login, saved addresses and newsletter subscription. Order records we must keep for accounting stay.')}</p>
+        {credit > 0 ? <p class="banner">{t('You have {amount} of store credit. Deleting the account gives it up.', { amount: money(credit) })}</p> : null}
         <div class="field" style="max-width:320px"><label for="password-3">{t('Password')}</label><input id="password-3" type="password" name="current" required /></div>
         <button class="btn btn-critical" type="submit">{t('Delete my account')}</button>
       </form>
@@ -1087,16 +1110,20 @@ acc.post('/account/data', requireCustomer, async (c) => {
     account: { email: cu.email, first_name: cu.first_name, last_name: cu.last_name, phone: cu.phone, email_verified: !!cu.email_verified_at, two_step_sign_in: await hasTotp(c.env.DB, cu.id, 'customer') },
     addresses: addresses.map((a) => ({ name: a.name, phone: a.phone, address: a.address, city: a.city, postal_code: a.postal_code, country: a.country, default: !!a.is_default })),
     newsletter: await subscriberStatus(c.env.DB, cu.email_key!),
+    store_credit: {
+      balance_cents: await creditBalance(c.env.DB, cu.id),
+      entries: (await entriesOf(c.env.DB, creditAccount(cu.id), 1000)).map((e) => ({ at: new Date(e.created_at).toISOString(), amount_cents: e.amount_cents, currency: e.currency, kind: e.kind, order: e.order_id })),
+    },
     subscriptions: await Promise.all((await withItems(c.env, (await c.env.DB.prepare('SELECT * FROM subscriptions WHERE customer_id = ? ORDER BY created_at DESC').bind(cu.id).all<Subscription>()).results)).map(async (x) => ({
       id: x.id, item: x.item_name, quantity: x.quantity, schedule: schedule(x), discount_percent: x.discount_pct, status: x.status,
       next_renewal: x.next_at ? new Date(x.next_at).toISOString() : null, orders_made: x.cycles + 1, deliver_to: await openSubPii(x),
     }))),
     orders: await Promise.all(orders.map(async (o) => ({
-      id: o.id, placed: o.created_at, status: o.status, currency: o.currency, total_cents: o.total_cents, subtotal_cents: o.subtotal_cents, discount_cents: o.discount_cents, tip_cents: o.tip_cents,
+      id: o.id, placed: o.created_at, status: o.status, currency: o.currency, ...(o.tender_cents ? { paid_from_balance_cents: o.tender_cents } : {}), total_cents: o.total_cents, subtotal_cents: o.subtotal_cents, discount_cents: o.discount_cents, discounts: orderDiscounts(o), tip_cents: o.tip_cents,
       shipping_to: o.pii_erased_at ? null : { name: o.buyer_name, address: o.buyer_address, city: o.buyer_city, postal_code: o.buyer_postal_code, country: o.buyer_country, phone: o.buyer_phone },
       note: o.pii_erased_at ? null : o.buyer_note,
       tracking: o.tracking_number ? { carrier: o.tracking_carrier, number: o.tracking_number } : null,
-      items: (await getLines(c.env.DB, o.id)).map((l) => ({ product: l.slug, quantity: l.quantity, unit_price_cents: l.unit_price_cents, ...(l.chosen_amount != null ? { chosen_amount: l.chosen_amount, chosen_unit: l.chosen_unit === 'btc' ? 'sats' : 'minor' } : {}) })),
+      items: (await getLines(c.env.DB, o.id)).map((l) => ({ product: l.slug, quantity: l.quantity, unit_price_cents: l.unit_price_cents, ...(l.backorder_qty ? { backorder_quantity: l.backorder_qty, backorder_date: l.backorder_date } : {}), ...(l.chosen_amount != null ? { chosen_amount: l.chosen_amount, chosen_unit: l.chosen_unit === 'btc' ? 'sats' : 'minor' } : {}) })),
       personal_data_erased: !!o.pii_erased_at,
     }))),
   };
@@ -1124,6 +1151,8 @@ acc.post('/account/delete', requireCustomer, async (c) => {
   await eraseReviewsOf(c.env.DB, cu.email_key ?? await eidx(cu.email));
   await cancelForCustomer(c.env, cu.id);
   await c.env.DB.batch([
+    // Store credit goes with the account (the delete button says so); its entries keep no note.
+    ...closeStatements(c.env.DB, creditAccount(cu.id), now()),
     c.env.DB.prepare("UPDATE cms_subscribers SET status = 'unsubscribed', updated_at = ? WHERE email = ?").bind(now(), cu.email_key),
     c.env.DB.prepare("DELETE FROM cms_sessions WHERE kind = 'customer' AND subject_id = ?").bind(cu.id),
     c.env.DB.prepare('DELETE FROM cms_customers WHERE id = ?').bind(cu.id),
@@ -1222,6 +1251,36 @@ acc.post('/account/subscriptions/:id/:action', requireCustomer, async (c) => {
   const r = await act(c.env, c.var.settings, sub, action, 'customer');
   flash(c, r.ok ? 'ok' : 'err', r.msg);
   return c.redirect(`/account/subscriptions#${sub.id}`, 303);
+});
+
+// ── Store credit (lib/credit.ts) ─────────────────────────────────────────
+const CREDIT_LABELS: Record<string, string> = { adjust: 'Changed by the shop', hold: 'Used on an order', release: 'Returned from a cancelled order', excess: 'Refund', refund: 'Refund' };
+
+acc.get('/account/credit', requireCustomer, async (c) => {
+  const cu = c.var.customer!;
+  if (!creditOn(c.var.settings)) return c.notFound();
+  const verified = !!cu.email_verified_at;
+  const balance = verified ? await creditBalance(c.env.DB, cu.id) : 0;
+  const history = verified ? await entriesOf(c.env.DB, creditAccount(cu.id), 100) : [];
+  return page(c, t('Store credit'), (
+    <AccountShell active="credit" c={c}>
+      <h1 style="margin-bottom:14px">{t('Store credit')}</h1>
+      <div class="card">
+        <div class="spread"><h2>{t('Balance')}</h2><b>{money(balance)}</b></div>
+        <p class="muted" style="margin:6px 0 0">{t('Tick “Use my store credit” at checkout to pay with it. What it does not cover is paid in Bitcoin.')}</p>
+      </div>
+      {history.length ? (
+        <div class="card">
+          {history.map((x) => (
+            <div class="spread" style="padding:6px 0;border-bottom:1px solid var(--border)">
+              <span>{t(CREDIT_LABELS[x.kind] ?? 'Changed by the shop')}{x.order_id ? ` · ${x.order_id}` : ''}<span class="muted"> · {fmtDate(x.created_at, false)}</span></span>
+              <b>{x.amount_cents < 0 ? '−' : '+'}{money(Math.abs(x.amount_cents))}</b>
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </AccountShell>
+  ), { heading: t('My account') });
 });
 
 // ── Newsletter preference ────────────────────────────────────────────────

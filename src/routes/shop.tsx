@@ -7,16 +7,21 @@ import { Hono } from 'hono';
 import { planLabel, type Plan } from '../core/subscriptions';
 import type { Context } from 'hono';
 import type { AppEnv } from '../types';
-import { CURRENCY, getProduct, loadProducts, productImageUrl, seedCatalog, type Product } from '../core/catalog';
+import { CURRENCY, getProduct, getProducts, loadProducts, productImageUrl, seedCatalog, splitKey, type Product } from '../core/catalog';
 import { paginate } from '../core/paging';
+import { applyFilters, facetsOf, filterParams, isNarrowed, parseFilters, type Filters } from '../core/filters';
 import { breadcrumbLd, organizationLd, productLd, productSeo, websiteLd } from '../core/seo';
 import { readShopStock } from '../core/stock';
+import { cartLines } from '../core/discounts';
+import { customerSegments, loadPriceRules, productOffers } from '../core/priceRules';
 import { relatedProducts } from '../core/related';
 import { SHOP_URL, STORE_DESCRIPTION } from '../core/store';
 import { getBtcRate, type BtcRate } from '../lib/btcRate';
 import { serveMedia } from '../lib/media';
 import { skipTurnstile } from '../lib/devmode';
 import { checkoutOpen } from '../lib/autoInvoice';
+import { creditBalance, creditOn } from '../lib/credit';
+import { anyCardWithBalance, giftCardsOn } from '../lib/giftcards';
 import { claimIpSlot } from '../core/placeOrder';
 import { clientIp } from '../lib/util';
 import { escapeHtml } from '../core/markdown';
@@ -26,14 +31,16 @@ import { grantStorefrontPass, hasStorefrontPass, passwordMatches, safeNext, stor
 import { PasswordPage } from '../views/password';
 import { abandonedReminder } from '../lib/email';
 import { adoptCheckout, checkoutForRecovery, openCheckoutPii, priceLines, type CheckoutLine } from '../lib/checkouts';
-import { EMAIL_RE, now } from '../lib/util';
+import { EMAIL_RE, isEmail, now } from '../lib/util';
 import { announceReview, approvedReviews, deliveredOrderFor, ratingOf, reviewableOrder, reviewsOn, submitReview, withRatings } from '../lib/reviews';
 import { checkReviewToken, parseReview, reviewsLd } from '../core/reviews';
 import { ReviewForm, type ReviewFormProps, type ReviewsCtx } from '../views/reviews';
-import { recordFailure, tooManyAttempts, verifyTurnstile } from '../lib/auth';
+import { flash, recordFailure, tooManyAttempts, verifyTurnstile } from '../lib/auth';
+import { contactFormEmail, sendMail } from '../lib/mail';
+import { ContactForm, MAX_CONTACT_MESSAGE, MAX_CONTACT_NAME } from '../views/contact';
 import { eidx } from '../lib/pii';
 import {
-  CartPage, CheckoutPage, CollectionsPage, PayInfoPage, SORT_OPTIONS, ProductPage, ReceivedPage, SearchPage, shopData, ShopDataScript, ShopIndexPage,
+  CartPage, CheckoutPage, CollectionsPage, PayInfoPage, SORT_OPTIONS, ProductPage, type BundleContent, ReceivedPage, SearchPage, shopData, ShopDataScript, ShopIndexPage,
   type GridLayout, type PageLayout, type ProductLayout,
 } from '../views/shop';
 import type { Theme } from '../theme/schema';
@@ -42,6 +49,7 @@ import { GroupSections, type RenderCtx } from '../theme/render';
 import { collectionProducts, getCollection, loadCollections, sortProducts, unitsSold, type CollectionSort } from '../core/collections';
 import { getArticle, getBlog, getPage, isLive, loadArticles, loadBlogs, loadPages, loadPolicies, policyByPath, publishedPolicies } from '../core/content';
 import { plainText } from '../core/markdown';
+import { entityFields } from '../core/customFields';
 import { MAX_QUERY, searchStore, type SearchResult } from '../core/search';
 import { shippableCountries } from '../core/shipping';
 import { shippingZones } from '../lib/shipping';
@@ -53,7 +61,7 @@ import { ArticlePage, atomFeed, BlogPage, ContentPage, excerptOf, pageDescriptio
  */
 const shop = new Hono<AppEnv>();
 
-type Loaded = { products: Product[]; stock: Record<string, number | null>; rate: BtcRate | null };
+type Loaded = { products: Product[]; stock: Record<string, number | null>; backorder: Record<string, string>; rate: BtcRate | null };
 
 async function load(c: Context<AppEnv>): Promise<Loaded> {
   const db = c.env.DB;
@@ -63,7 +71,7 @@ async function load(c: Context<AppEnv>): Promise<Loaded> {
     readShopStock(db, products),
     getBtcRate((p) => { try { c.executionCtx.waitUntil(p); } catch { /* no ctx in tests */ } }),
   ]);
-  return { products, stock: stock.bySlug, rate };
+  return { products, stock: stock.bySlug, backorder: stock.backorder, rate };
 }
 
 const page = (c: Context<AppEnv>, title: string, body: any, opts: { description?: string; image?: string; noindex?: boolean; canonicalQuery?: string; jsonLd?: object[]; ogType?: string; active?: 'home' | 'shop' | 'cart' | 'search'; status?: number; turnstile?: boolean; sections?: boolean } = {}) =>
@@ -74,6 +82,12 @@ const page = (c: Context<AppEnv>, title: string, body: any, opts: { description?
     </StoreLayout>,
     (opts.status ?? 200) as any,
   );
+
+/** The bot-check key for storefront forms; none where the check is skipped (local development). */
+const turnstileKey = (c: Context<AppEnv>) => (skipTurnstile(c.env, c.req.url, c.req.header('host')) ? '' : (c.env.PUBLIC_TURNSTILE_SITE_KEY ?? ''));
+
+/** The form's address answers only while the live theme shows a contact form somewhere. */
+const hasContactForm = (theme: Theme) => Object.values(theme.groups).some((nodes) => nodes?.some((n) => n.type === 'contact-form' && !n.hidden));
 
 /** The settings of a template's main section (product, product grid, page content). */
 const mainOf = (theme: Theme, group: string, type: string): Record<string, any> => theme.groups[group]?.find((n) => n.type === type)?.settings ?? {};
@@ -88,14 +102,14 @@ async function templateCtx(c: Context<AppEnv>, d: Loaded, group: string): Promis
   const collections = has('featured-products', 'collection-list') ? await loadCollections(c.env.DB, { status: 'active' }) : [];
   const [blogs, posts] = has('blog-posts') ? await Promise.all([loadBlogs(c.env.DB), loadArticles(c.env.DB, { live: true, limit: 50 })]) : [[], { articles: [] }];
   return {
-    theme: c.var.theme, settings: c.var.settings, customer: c.var.customer ?? null, editor: c.var.themeEditor, products: d.products, stock: d.stock, rate: d.rate, collections,
-    blogs, articles: posts.articles,
+    theme: c.var.theme, settings: c.var.settings, customer: c.var.customer ?? null, editor: c.var.themeEditor, products: d.products, stock: d.stock, backorder: d.backorder, rate: d.rate, collections,
+    blogs, articles: posts.articles, turnstileKey: turnstileKey(c),
   };
 }
 
 const gridLayout = (theme: Theme): GridLayout => {
   const m = mainOf(theme, 'collection', 'collection-main');
-  return { columns: String(m.columns ?? 'auto'), showDescription: m.show_description !== false, showImage: m.show_image !== false, showFilters: m.show_filters !== false };
+  return { columns: String(m.columns ?? 'auto'), showDescription: m.show_description !== false, showImage: m.show_image !== false, showFilters: m.show_filters !== false, showFields: m.show_custom_fields !== false };
 };
 
 shop.get('/media/*', serveMedia);
@@ -106,22 +120,28 @@ shop.get('/', async (c) => {
   const wantsPosts = c.var.theme.groups.home.some((n) => n.type === 'blog-posts');
   const [blogs, posts] = wantsPosts ? await Promise.all([loadBlogs(c.env.DB), loadArticles(c.env.DB, { live: true, limit: 50 })]) : [[], { articles: [] }];
   const ctx = {
-    theme: c.var.theme, settings: c.var.settings, customer: c.var.customer ?? null, editor: c.var.themeEditor, products: d.products, stock: d.stock, rate: d.rate, collections,
-    blogs, articles: posts.articles,
+    theme: c.var.theme, settings: c.var.settings, customer: c.var.customer ?? null, editor: c.var.themeEditor, products: d.products, stock: d.stock, backorder: d.backorder, rate: d.rate, collections,
+    blogs, articles: posts.articles, turnstileKey: turnstileKey(c),
   };
   return page(c, c.var.settings.store_name, <>
     <GroupSections group="home" ctx={ctx} />
-    <ShopDataScript data={shopData(d.products, d.stock, d.rate)} />
+    <ShopDataScript data={shopData(d.products, d.stock, d.rate, d.backorder)} />
   </>, {
     description: STORE_DESCRIPTION, active: 'home', sections: true,
     jsonLd: [organizationLd({ name: c.var.settings.store_name, url: SHOP_URL, email: c.var.settings.contact_email || undefined }), websiteLd({ name: c.var.settings.store_name, url: SHOP_URL })],
   });
 });
 
-/** The list's own URL with its sort and filter, which the page links build on. */
-const listBase = (c: Context<AppEnv>, sort: CollectionSort, fallbackSort: CollectionSort, available: boolean) => {
-  const q = [sort !== fallbackSort ? `sort=${sort}` : '', available ? 'available=1' : ''].filter(Boolean).join('&');
+/** The list's own URL with its sort and filters, which the page links build on. */
+const listBase = (c: Context<AppEnv>, sort: CollectionSort, fallbackSort: CollectionSort, filters: Filters) => {
+  const q = new URLSearchParams([...(sort !== fallbackSort ? [['sort', sort]] : []), ...filterParams(filters)]).toString();
   return `${c.req.path}${q ? `?${q}` : ''}`;
+};
+
+/** The filters in the address, among what this list can be filtered on. */
+const filtersOf = (c: Context<AppEnv>, list: Product[]) => {
+  const facets = facetsOf(list);
+  return { facets, filters: parseFilters(new URL(c.req.url).searchParams, facets) };
 };
 
 const sortOf = (c: Context<AppEnv>, fallback: CollectionSort): CollectionSort => (SORT_OPTIONS.find((o) => o.value === c.req.query('sort'))?.value ?? fallback);
@@ -129,16 +149,15 @@ const sortOf = (c: Context<AppEnv>, fallback: CollectionSort): CollectionSort =>
 shop.get('/shop', async (c) => {
   const d = await load(c);
   const sort = sortOf(c, 'manual');
-  const available = c.req.query('available') === '1';
-  let list = sortProducts(d.products, sort, sort === 'best-selling' ? await unitsSold(c.env.DB) : {});
-  if (available) list = list.filter((p) => (d.stock[p.slug] ?? 1) > 0);
+  const { facets, filters } = filtersOf(c, d.products);
+  const list = applyFilters(sortProducts(d.products, sort, sort === 'best-selling' ? await unitsSold(c.env.DB) : {}), d.stock, filters);
   const ctx = await templateCtx(c, d, 'collection');
   const pg = paginate(list, c.req.query('page'));
-  const main = <ShopIndexPage products={pg.items} stock={d.stock} rate={d.rate} sort={sort} available={available} total={d.products.length} layout={gridLayout(c.var.theme)} paging={{ page: pg.page, pages: pg.pages, count: pg.total, base: listBase(c, sort, 'manual', available) }} />;
+  const main = <ShopIndexPage products={pg.items} stock={d.stock} backorder={d.backorder} rate={d.rate} sort={sort} facets={facets} filters={filters} total={d.products.length} layout={gridLayout(c.var.theme)} paging={{ page: pg.page, pages: pg.pages, count: pg.total, base: listBase(c, sort, 'manual', filters) }} />;
   return page(c, pg.page > 1 ? t('Shop · Page {n}', { n: pg.page }) : t('Shop'), <>
     <GroupSections group="collection" ctx={{ ...ctx, main }} />
-    <ShopDataScript data={shopData(d.products, d.stock, d.rate)} />
-  </>, { description: STORE_DESCRIPTION, active: 'shop', noindex: c.req.query('sort') !== undefined || available, canonicalQuery: pg.page > 1 ? `?page=${pg.page}` : '', sections: true });
+    <ShopDataScript data={shopData(d.products, d.stock, d.rate, d.backorder)} />
+  </>, { description: STORE_DESCRIPTION, active: 'shop', noindex: c.req.query('sort') !== undefined || filters.available || isNarrowed(filters), canonicalQuery: pg.page > 1 ? `?page=${pg.page}` : '', sections: true });
 });
 
 shop.get('/collections', async (c) => {
@@ -171,8 +190,8 @@ shop.get('/search', async (c) => {
   }
   const { d, r } = await storeSearch(c, q);
   return page(c, t('Search: {q}', { q: q.trim() }), <>
-    <SearchPage q={q} r={r} stock={d.stock} rate={d.rate} />
-    <ShopDataScript data={shopData(d.products, d.stock, d.rate)} />
+    <SearchPage q={q} r={r} stock={d.stock} backorder={d.backorder} rate={d.rate} />
+    <ShopDataScript data={shopData(d.products, d.stock, d.rate, d.backorder)} />
   </>, { noindex: true, active: 'search' });
 });
 
@@ -181,27 +200,28 @@ shop.get('/collections/:handle', async (c) => {
   if (!col || (col.status !== 'active' && !c.var.themeEditor)) return c.notFound();
   const d = await load(c);
   const sort = sortOf(c, col.sort);
-  const available = c.req.query('available') === '1';
   const sales = sort === 'best-selling' ? await unitsSold(c.env.DB) : {};
   const all = collectionProducts(col, d.products, d.stock, sales, sort);
-  const list = available ? all.filter((p) => (d.stock[p.slug] ?? 1) > 0) : all;
+  const { facets, filters } = filtersOf(c, all);
+  const list = applyFilters(all, d.stock, filters);
   const ctx = await templateCtx(c, d, 'collection');
   const pg = paginate(list, c.req.query('page'));
-  const main = <ShopIndexPage products={pg.items} stock={d.stock} rate={d.rate} title={col.title} description={col.description} image={col.image} sort={sort} available={available} total={all.length} layout={gridLayout(c.var.theme)} paging={{ page: pg.page, pages: pg.pages, count: pg.total, base: listBase(c, sort, col.sort, available) }} />;
+  const fields = await entityFields(c.env.DB, 'collection', col.handle);
+  const main = <ShopIndexPage fields={fields} products={pg.items} stock={d.stock} backorder={d.backorder} rate={d.rate} title={col.title} description={col.description} image={col.image} sort={sort} facets={facets} filters={filters} total={all.length} layout={gridLayout(c.var.theme)} paging={{ page: pg.page, pages: pg.pages, count: pg.total, base: listBase(c, sort, col.sort, filters) }} />;
   return page(c, `${col.seoTitle || col.title}${pg.page > 1 ? ` · ${t('Page {n}', { n: pg.page })}` : ''}`, <>
-    <GroupSections group="collection" ctx={{ ...ctx, main }} />
-    <ShopDataScript data={shopData(d.products, d.stock, d.rate)} />
+    <GroupSections group="collection" ctx={{ ...ctx, main, fields: { resource: 'collection', values: fields } }} />
+    <ShopDataScript data={shopData(d.products, d.stock, d.rate, d.backorder)} />
   </>, {
     sections: true,
     description: col.seoDescription || col.description.split('\n')[0]?.slice(0, 200) || STORE_DESCRIPTION,
     image: col.image ? `${SHOP_URL}${productImageUrl(col.image)}` : undefined,
-    active: 'shop', noindex: c.req.query('sort') !== undefined || available, canonicalQuery: pg.page > 1 ? `?page=${pg.page}` : '',
+    active: 'shop', noindex: c.req.query('sort') !== undefined || filters.available || isNarrowed(filters), canonicalQuery: pg.page > 1 ? `?page=${pg.page}` : '',
   });
 });
 
 shop.get('/shop/cart', async (c) => {
   const d = await load(c);
-  return page(c, t('Cart'), <><CartPage /><ShopDataScript data={shopData(d.products, d.stock, d.rate)} /></>, { noindex: true, active: 'cart' });
+  return page(c, t('Cart'), <><CartPage /><ShopDataScript data={shopData(d.products, d.stock, d.rate, d.backorder)} /></>, { noindex: true, active: 'cart' });
 });
 
 shop.get('/shop/checkout', async (c) => {
@@ -210,9 +230,13 @@ shop.get('/shop/checkout', async (c) => {
   const siteKey = c.env.PUBLIC_TURNSTILE_SITE_KEY ?? '';
   const reminder = c.var.settings.abandoned_checkouts ? await abandonedReminder(c.env.DB) : null;
   const skipped = skipTurnstile(c.env, c.req.url, c.req.header('host'));
+  const cu = c.var.customer;
+  const credit = creditOn(c.var.settings) && cu?.email_verified_at ? await creditBalance(c.env.DB, cu.id) : 0;
+  // Cards already sold stay spendable after the setting is turned off.
+  const giftBox = giftCardsOn(c.var.settings) || await anyCardWithBalance(c.env.DB);
   return page(c, t('Checkout'), <>
-    <CheckoutPage siteKey={siteKey} turnstileSkipped={skipped} paymentsReady={checkoutOpen(c.env)} saveCheckout={!!c.var.settings.abandoned_checkouts} reminder={!!reminder} contact={c.var.settings.contact_email} policies={c.var.policies} countries={zones.length ? shippableCountries(zones) : null} tips={tipSettings(c.var.settings)} />
-    <ShopDataScript data={shopData(d.products, d.stock, d.rate)} />
+    <CheckoutPage siteKey={siteKey} turnstileSkipped={skipped} paymentsReady={checkoutOpen(c.env)} saveCheckout={!!c.var.settings.abandoned_checkouts} reminder={!!reminder} contact={c.var.settings.contact_email} policies={c.var.policies} countries={zones.length ? shippableCountries(zones) : null} tips={tipSettings(c.var.settings)} credit={credit} giftCard={giftBox} />
+    <ShopDataScript data={shopData(d.products, d.stock, d.rate, d.backorder)} />
   </>, { noindex: true, active: 'cart' });
 });
 
@@ -220,7 +244,7 @@ shop.get('/shop/order/received', async (c) => {
   const d = await load(c);
   return page(c, t('Request received'), <>
     <ReceivedPage contact={c.var.settings.contact_email} />
-    <ShopDataScript data={shopData(d.products, d.stock, d.rate)} />
+    <ShopDataScript data={shopData(d.products, d.stock, d.rate, d.backorder)} />
   </>, { noindex: true });
 });
 
@@ -291,32 +315,62 @@ async function productPage(c: Context<AppEnv>, attempt?: ReviewAttempt, status =
   // A template with only its main section needs just this product; extra sections (featured products…) need the catalog.
   const extra = (c.var.theme.groups.product?.length ?? 0) > 1;
   const d = extra ? await load(c) : null;
-  const [stock, rate] = d ? [{ bySlug: d.stock }, d.rate] : await Promise.all([
+  const [stock, rate] = d ? [{ bySlug: d.stock, backorder: d.backorder }, d.rate] : await Promise.all([
     readShopStock(db, [p]),
     getBtcRate((x) => { try { c.executionCtx.waitUntil(x); } catch { /* no ctx */ } }),
   ]);
   const m = mainOf(c.var.theme, 'product', 'product-main');
-  const layout: ProductLayout = { gallery: m.gallery_position === 'right' ? 'right' : 'left', breadcrumb: m.show_breadcrumb !== false, description: m.show_description !== false, specs: m.show_specs !== false };
-  const ctx: RenderCtx = d ? await templateCtx(c, d, 'product') : { theme: c.var.theme, settings: c.var.settings, customer: c.var.customer ?? null, editor: c.var.themeEditor };
+  const layout: ProductLayout = { gallery: m.gallery_position === 'right' ? 'right' : 'left', breadcrumb: m.show_breadcrumb !== false, description: m.show_description !== false, specs: m.show_specs !== false, fields: m.show_custom_fields !== false };
+  const ctx: RenderCtx = d ? await templateCtx(c, d, 'product') : { theme: c.var.theme, settings: c.var.settings, customer: c.var.customer ?? null, editor: c.var.themeEditor, turnstileKey: turnstileKey(c) };
   const { results: planRows } = await db.prepare('SELECT * FROM subscription_plans WHERE product_slug = ?1 AND active = 1 ORDER BY interval DESC, interval_count, id').bind(p.slug).all<Plan>();
   const plans = planRows.map((x) => ({ id: x.id, label: planLabel(x), discountPct: x.discount_pct }));
-  const main = <ProductPage p={p} stock={stock.bySlug} rate={rate} variant={c.req.query('variant')} layout={layout} plans={p.pwyw ? [] : plans} signedIn={!!c.var.customer?.email_verified_at} />;
+  const fields = await entityFields(db, 'product', p.slug);
+  // Quantity and wholesale prices (core/priceRules.ts). Segment rules show only to a signed-in member, whose page is never cached.
+  const priceRules = p.pwyw || p.giftCard ? [] : await loadPriceRules(db);
+  let offers: ReturnType<typeof productOffers> = [];
+  if (priceRules.length) {
+    const [[line], segments] = await Promise.all([
+      cartLines(db, [{ slug: p.slug, quantity: 1, unitPriceCents: p.priceCents }], [p], priceRules),
+      customerSegments(db, c.var.customer?.email_verified_at ? c.var.customer.id : null, priceRules),
+    ]);
+    offers = productOffers(line, priceRules, segments);
+  }
+  // A bundle lists its items (core/bundles.ts).
+  let contents: BundleContent[] = [];
+  if (p.bundle) {
+    const items = await getProducts(db, p.bundle.items.map((i) => i.key));
+    // Nothing is listed while an item is unpublished: its name is not the public's yet (or any more).
+    const listed = p.bundle.items.every((i) => items.get(splitKey(i.key).slug)?.status === 'active');
+    contents = (listed ? p.bundle.items : []).map((i) => {
+      const { slug, variantId } = splitKey(i.key);
+      const item = items.get(slug);
+      const v = variantId ? item?.variants.find((x) => x.id === variantId) : null;
+      return {
+        quantity: i.quantity,
+        name: item ? `${item.name}${v ? ` — ${v.title}` : ''}` : i.name,
+        href: `/shop/${slug}${v ? `?variant=${v.id}` : ''}`,
+      };
+    });
+  }
+  const main = <ProductPage contents={contents} offers={offers} fields={fields} p={p} stock={stock.bySlug} backorder={stock.backorder} rate={rate} variant={c.req.query('variant')} layout={layout} plans={p.pwyw ? [] : plans} signedIn={!!c.var.customer?.email_verified_at} />;
   // Automatic related products (core/related.ts): from the full catalog, with their own stock.
   const catalog = d ? d.products : await loadProducts(db, { status: 'active' });
-  const relStock = d ? stock.bySlug : (await readShopStock(db, catalog)).bySlug;
-  const related = await withRatings(db, c.var.settings, relatedProducts(p, catalog, (x) => (x.variants.length ? x.variants.map((vv) => vv.key) : [x.slug]).some((k) => (relStock[k] ?? 1) > 0)));
+  const rel = d ? stock : await readShopStock(db, catalog);
+  const relStock = rel.bySlug;
+  const related = await withRatings(db, c.var.settings, relatedProducts(p, catalog, (x) => (x.variants.length ? x.variants.map((vv) => vv.key) : [x.slug]).some((k) => (relStock[k] ?? 1) > 0 || !!rel.backorder[k])));
   const seo = productSeo(p, STORE_DESCRIPTION);
   const url = `${SHOP_URL}/shop/${p.slug}`;
   const image = p.image ? `${SHOP_URL}${productImageUrl(p.image)}` : undefined;
   const inStock = (p.variants.length ? p.variants.map((v) => v.key) : [p.slug]).some((k) => (stock.bySlug[k] ?? 1) > 0);
+  const onBackorder = !inStock && !!stock.backorder[p.slug];
   return page(c, seo.title, <>
-    <GroupSections group="product" ctx={{ ...ctx, main, related, reviews, stock: { ...ctx.stock, ...relStock } }} />
-    <ShopDataScript data={shopData(d ? d.products : [p, ...related], { ...stock.bySlug, ...relStock }, rate)} />
+    <GroupSections group="product" ctx={{ ...ctx, main, related, reviews, fields: { resource: 'product', values: fields }, stock: { ...ctx.stock, ...relStock }, backorder: { ...ctx.backorder, ...rel.backorder } }} />
+    <ShopDataScript data={shopData(d ? d.products : [p, ...related], { ...stock.bySlug, ...relStock }, rate, { ...stock.backorder, ...rel.backorder })} />
   </>, {
     description: seo.description, image, ogType: 'product',
     jsonLd: [
       // Ratings and reviews only from approved reviews, and only while reviews are on.
-      { ...productLd(p, { url, image, currency: CURRENCY, inStock, description: seo.description }), ...(reviews ? reviewsLd(reviews.rating, reviews.page === 1 ? reviews.list : (await approvedReviews(db, p.slug, 1)).list) : {}) },
+      { ...productLd(p, { url, image, currency: CURRENCY, inStock, backorder: onBackorder, description: seo.description }), ...(reviews ? reviewsLd(reviews.rating, reviews.page === 1 ? reviews.list : (await approvedReviews(db, p.slug, 1)).list) : {}) },
       breadcrumbLd([{ name: t('Home'), url: SHOP_URL }, { name: t('Shop'), url: `${SHOP_URL}/shop` }, { name: p.name, url }]),
     ],
     active: 'shop', sections: true, status,
@@ -383,6 +437,55 @@ shop.post('/reviews/write/:order/:slug', async (c) => {
 shop.get('/pay-with-bitcoin', (c) =>
   page(c, t('How paying with Bitcoin works'), <PayInfoPage contact={c.var.settings.contact_email} />, { description: t('On-chain Bitcoin payments: how ordering, invoices and shipping work.') }));
 
+// ── Contact form (theme section "Contact form"; views/contact.tsx) ──────
+/**
+ * Emails a shopper's message to the store's contact address. Nothing is stored. It passes the
+ * attempt limit and Turnstile, and can only ever reach the merchant, so it is no mail relay.
+ * A failed send shows the form again with what was typed.
+ */
+shop.post('/contact', async (c) => {
+  if (!hasContactForm(c.var.theme)) return c.notFound();
+  const f = await c.req.parseBody();
+  const one = (x: unknown) => String(Array.isArray(x) ? x[0] : x ?? '');
+  const values = {
+    name: one(f.name).replace(/[\u0000-\u001F\u007F]+/g, ' ').trim().slice(0, MAX_CONTACT_NAME),
+    email: one(f.email).trim().slice(0, 254),
+    message: one(f.message).replace(/\r\n?/g, '\n').trim().slice(0, MAX_CONTACT_MESSAGE),
+  };
+  // Where to go afterwards. A form shown again after an error posts from /contact itself, so it carries the first page along.
+  const returnTo = (() => {
+    let path = one(f.back);
+    if (!path) {
+      try {
+        const u = new URL(c.req.header('referer') ?? '');
+        if (u.origin === new URL(c.req.url).origin) path = u.pathname + u.search;
+      } catch { /* no referrer */ }
+    }
+    path = safeNext(path);
+    // Only the form's own address (also under a language prefix): a page called /pages/contact is a fine place to return to.
+    return /^(\/[a-z]{2})?\/contact\/?(\?|$)/.test(path) ? '/' : path;
+  })();
+  const fail = (field: 'email' | 'message' | 'form', text: string, status = 400) =>
+    page(c, t('Contact us'), (
+      <section class="section t-contact">
+        <div class="page-title"><h1>{t('Contact us')}</h1></div>
+        <ContactForm siteKey={turnstileKey(c)} attempt={{ values, back: returnTo, error: { field, text } }} />
+      </section>
+    ), { noindex: true, status, sections: true });
+  const sent = () => { flash(c, 'ok', t('Thanks, your message has been sent.')); return c.redirect(returnTo, 303); };
+  if (one(f.website)) return sent(); // bots: say thanks, send nothing
+  if (!isEmail(values.email)) return fail('email', t('Enter the email address we can answer you at.'));
+  if (!values.message) return fail('message', t('Write a message first.'));
+  const who = values.email.toLowerCase();
+  if (await tooManyAttempts(c, 'contact', who)) return fail('form', t('Too many messages from here just now. Try again in a while.'), 429);
+  if (!(await verifyTurnstile(c, one(f['cf-turnstile-response'])))) return fail('form', t('The bot check didn’t pass. Try again.'));
+  await recordFailure(c, 'contact', who); // counts every send toward the limit
+  const to = c.var.settings.contact_email;
+  const r = await sendMail(c.env, { to, ...contactFormEmail(c.var.settings, values) });
+  if (!r.ok) return fail('form', t('Your message couldn’t be sent. Please write to {email} instead.', { email: to }), 502);
+  return sent();
+});
+
 // ── Pages, blogs, policies (core/content.ts) ────────────────────────────
 shop.get('/pages/:handle', async (c) => {
   const p = await getPage(c.env.DB, c.req.param('handle'));
@@ -392,12 +495,12 @@ shop.get('/pages/:handle', async (c) => {
   const wanted = override !== undefined ? (override === 'default' ? '' : override) : p.template;
   const group = wanted && c.var.theme.groups[`page-${wanted}`] ? `page-${wanted}` : 'page';
   const d = (c.var.theme.groups[group]?.length ?? 0) > 1 ? await load(c) : null;
-  const ctx: RenderCtx = d ? await templateCtx(c, d, group) : { theme: c.var.theme, settings: c.var.settings, customer: c.var.customer ?? null, editor: c.var.themeEditor };
+  const ctx: RenderCtx = d ? await templateCtx(c, d, group) : { theme: c.var.theme, settings: c.var.settings, customer: c.var.customer ?? null, editor: c.var.themeEditor, turnstileKey: turnstileKey(c) };
   const m = mainOf(c.var.theme, group, 'page-content');
   const layout: PageLayout = { width: m.width === 'wide' ? 'wide' : 'narrow', alignment: m.alignment === 'center' ? 'center' : 'left', showTitle: m.show_title !== false };
   return page(c, p.seoTitle || p.title, <>
     <GroupSections group={group as any} ctx={{ ...ctx, main: <ContentPage title={p.title} body={p.body} layout={layout} /> }} />
-    {d ? <ShopDataScript data={shopData(d.products, d.stock, d.rate)} /> : null}
+    {d ? <ShopDataScript data={shopData(d.products, d.stock, d.rate, d.backorder)} /> : null}
   </>, { description: pageDescription(p), noindex: false, sections: true });
 });
 

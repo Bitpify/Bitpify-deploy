@@ -113,10 +113,14 @@ export interface SiteOrder {
   status: SiteStatus;
   currency: string;
   total_cents: number; // items after discounts — shipping is quoted with the invoice
+  /** Paid from a balance (store credit, core/ledger.ts). The Bitcoin invoice is for the rest. 0 or absent on most orders. */
+  tender_cents?: number;
   /** Items before discounts (null on orders from before discounts existed). */
   subtotal_cents: number | null;
   discount_cents: number;
   discount_title: string | null;
+  /** Every discount the order got (core/discounts.ts, OrderDiscount[] as JSON); null on older orders. */
+  discount_lines: string | null;
   free_shipping: number;
   /** Shipping rate picked at checkout, and its price then (NULL on older orders). */
   shipping_rate: string | null;
@@ -187,9 +191,13 @@ export interface OrderMeta {
   shipped_at: number | null;
   delivered_at: number | null;
   pii_erased_at: number | null;
+  /** What the order is worth after its paid items were changed (lib/orderEdits.ts); null: never changed. */
+  edited_value_cents?: number | null;
   customer_id: string | null;
   /** "Ships in March 2027": the pre-order note(s) the order was placed with; '' = none. */
   preorder_note: string;
+  /** Units of this order that were sold on backorder. */
+  backorder_units?: number;
   /** 'digital': every item is a digital product, delivered when paid (lib/digital.ts). */
   delivery: '' | 'digital';
   /** On-chain transaction ids that paid the order, comma-separated; '' = none known (lib/txid.ts). */
@@ -228,6 +236,16 @@ export interface OrderLine {
   weightG: number | null;
   /** A digital product: downloaded, never shipped. */
   digital: boolean;
+  /** A bundle line: what one unit held when it was ordered (core/bundles.ts). */
+  components?: import('./core/bundles.ts').Component[];
+  /** What a price rule took off this line (core/priceRules.ts). */
+  break_cents?: number;
+  /** Backorder (core/backorders.ts): units not in stock when ordered, how many still are not, and the date promised. */
+  backorder_qty?: number;
+  backorder_owed?: number;
+  backorder_date?: string | null;
+  /** This line sold gift cards (order_lines.gift_card): no VAT, no discount, and codes once paid. */
+  giftCard?: boolean;
   /**
    * Pay what you want (core/pwyw.ts): what the buyer chose for one item, in chosen_unit's minor units (cents of the
    * store currency, or sats), and the bounds it was accepted under. All null on a fixed-price line.
@@ -325,6 +343,8 @@ export interface Settings {
   html_cache_version: string;
   /** 1 = answer AI shopping agents' UCP catalog requests (routes/ucp.ts, docs/ucp.md). Off by default. */
   ucp_catalog: number;
+  /** 1 = publish the product feed for shopping services (routes/productFeed.ts, docs/product-feed.md). Off by default. */
+  product_feed: number;
   /** Storefront language without a URL prefix (i18n/languages.ts code). */
   default_language: string;
   /** Other storefront languages that are on, comma-separated codes, each under /<code>/. Empty = one language. */
@@ -341,6 +361,12 @@ export interface Settings {
   phone_policy: string;
   /** Tips at checkout (core/pwyw.ts tipSettings), off by default: 1 = offer a tip. */
   tips_enabled: number;
+  /** 1: customers with an account can hold store credit and spend it at checkout (lib/credit.ts). */
+  store_credit: number;
+  /** 1: gift card products can be sold (lib/giftcards.ts). Cards already sold can be spent either way. */
+  gift_cards: number;
+  /** 1: the admin API answers (routes/adminApi.ts). Off by default. */
+  api_enabled: number;
   /** Up to three suggested tip percentages, "5,10,15". */
   tip_percents: string;
   /** 1 = the buyer may also type their own tip amount. */
