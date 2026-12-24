@@ -2,15 +2,19 @@
 // Copyright (C) 2026 MrCryptHODL, trading as Bitpify.com, and the Bitpify contributors.
 
 /** @jsxImportSource hono/jsx */
+import { maxStaff } from '../../lib/limits';
+import { visibleSettings } from '../../lib/settingsNav';
 import { MAX_TIP_PERCENTS, parseTipPercents, TIP_PERCENT_RANGE, tipSettings } from '../../core/pwyw';
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import type { Admin, AppEnv } from '../../types';
 import { accessConfigured } from '../../lib/access';
-import { CURRENCY, invoiceExpiryMinutes, overpaymentThresholdLabel, paymentPolicy, speedPolicy, storeConfig } from '../../lib/site';
+import { CONFIRMATION_CHOICES, CURRENCY, invoiceExpiryMinutes, overpaymentThresholdLabel, paymentPolicy, speedPolicy, storeConfig, supportedConfirmations } from '../../lib/site';
 import { browserLabel, clearFailures, confirmedRecently, flash, issueToken, markConfirmed, listSessions, revokeOtherSessions, revokeSession, recordFailure, revokeAllSessions, startSession, tooManyAttempts } from '../../lib/auth';
 import { hashPassword, newId, verifyPassword } from '../../lib/crypto';
 import { saveSettings } from '../../lib/settings';
+import type { Settings } from '../../types';
+import { cleanEmailLogo, emailStyle } from '../../core/emailLook';
 import { LIMIT_RANGES } from '../../core/orderLimits';
 import { PAYMENT_RANGES } from '../../core/paymentPolicy';
 import { MAIL, validMailFrom } from '../../core/liveMail';
@@ -27,6 +31,7 @@ import { BREACHED_MESSAGE, passwordBreached } from '../../lib/pwned';
 import { canOpen, DEFAULT_STAFF, isViewable, parsePermissions, PERMISSIONS, serializePermissions, type Grant } from '../../lib/permissions';
 import { raw } from 'hono/html';
 import { RETENTION } from '../../lib/retention';
+import { RETENTION_DEFAULTS, RETENTION_MAX_DAYS, RETENTION_SETTINGS, retentionPolicy, type RetentionSettingKey } from '../../core/retentionPolicy';
 import { eidx, piiKeyId } from '../../lib/pii';
 import { mailConfigured, securityNoticeEmail, sendMail, staffResetEmail } from '../../lib/mail';
 import { checkSecret, forgetSecrets, savedSecrets, sealSecret, SECRET_FIELDS, SECRET_GROUPS, type SecretGroup } from '../../lib/secrets';
@@ -45,33 +50,12 @@ import { INDEX_CHECK, shopLink } from '../../core/store';
 
 const r = new Hono<AppEnv>();
 
-const SECTIONS = [
-  ['general', 'Store details', 'Name, contact email, search description, time zone, low-stock alerts'],
-  ['limits', 'Order limits', 'How much one buyer can hold before paying'],
-  ['shipping', 'Shipping and delivery', 'Shipping zones, rates and carriers'],
-  ['taxes', 'Taxes and duties', 'VAT rates by country, and whether prices include it'],
-  ['checkout', 'Payments', 'Payment terms: confirmations, invoice window, reminders; BTCPay connection'],
-  ['checkout-text', 'Checkout', 'Optional checkbox and the "Why shop with us" points'],
-  ['reviews', 'Product reviews', 'Reviews with verified buyers, and the review request email'],
-  ['store-credit', 'Store credit', 'Balances customers can pay with, and what is outstanding'],
-  ['gift-cards', 'Gift cards', 'Sell codes that pay at checkout, and what is outstanding'],
-  ['notifications', 'Notifications', 'Email, Telegram, live tracking'],
-  ['emails', 'Email templates', 'Reword the order emails buyers receive'],
-  ['webhooks', 'Webhooks', 'Send order events to your own systems'],
-  ['api', 'API access', 'Tokens for your own programs: products, stock and orders'],
-  ['custom-fields', 'Custom fields', 'Extra fields of your own on products and collections'],
-  ['policies', 'Policies', 'Refund, privacy, terms, shipping and contact pages'],
-  ['privacy', 'Privacy & data', 'What is deleted when, order-request expiry, data access log'],
-  ['activity', 'Activity log', 'Who changed products, discounts, shipping and the theme'],
-  ['staff', 'Users and permissions', 'Staff accounts, what they can open, your sign-in and password'],
-];
-
 r.get('/', (c) =>
   render(c, 'Settings', 'settings', (
     <div class="page-narrow">
       <PageHeader title="Settings" />
       <div class="card card-flush">
-        {SECTIONS.filter(([k]) => canOpen(c.var.admin!, `/admin/settings/${k}`)).map(([k, t, d], i) => (
+        {visibleSettings(c.var.admin!).map(([k, t, d], i) => (
           <a href={`/admin/settings/${k}`} class="spread" style={`padding:14px 16px;color:var(--text);${i ? 'border-top:1px solid var(--border)' : ''}`}>
             <div><div class="fw-6">{t}</div><div class="muted">{d}</div></div>
             <span class="muted">›</span>
@@ -122,7 +106,7 @@ r.post('/general', async (c) => {
   const patch = {
     store_name: str(f.store_name, 60) || storeConfig.store.name, contact_email: email,
     store_description: str(f.store_description, 320), time_zone: tz,
-    low_stock_threshold: Math.max(0, int(f.low_stock_threshold, 3)),
+    low_stock_threshold: Math.max(0, int(f.low_stock_threshold, 5)),
   };
   await saveSettings(c.env.DB, patch);
   const changed = (Object.keys(patch) as (keyof typeof patch)[]).filter((k) => String(patch[k]) !== String(before[k]));
@@ -208,6 +192,7 @@ const qs = (who: string, q: string) => {
 
 r.get('/privacy', async (c) => {
   const s = c.var.settings;
+  const rp = retentionPolicy(s);
   const log = await readLog(c, 'cms_pii_access');
   const base = `/admin/settings/privacy${qs(log.who, log.q)}`;
   return render(c, 'Privacy & data', 'settings', (
@@ -217,12 +202,41 @@ r.get('/privacy', async (c) => {
       <Annotated id="pv-del" title="What is deleted, and when" about="An hourly job removes the buyer's name, address, phone, note and email. The order id, date, items, amounts and country stay as an anonymous sales record.">
       <div class="card">
         <ul style="margin:0;padding-left:18px;line-height:1.7">
-          <li>{RETENTION.afterDeliveryDays} days after delivery, or {RETENTION.afterShippingNoScanDays} days after shipping when there is no delivery scan.</li>
-          <li>As soon as an order is cancelled or expired.</li>
-          <li>{RETENTION.expiredInvoiceDays} days after an invoice runs out unpaid: the order is closed, stock returns, and its data is removed.</li>
+          <li>{rp.afterDeliveryDays ? `${rp.afterDeliveryDays} days after delivery` : 'Delivered orders: kept until you erase them'}, {rp.afterShippingNoScanDays ? `or ${rp.afterShippingNoScanDays} days after shipping when there is no delivery scan` : 'and orders shipped without a delivery scan are kept until you erase them'}.</li>
+          <li>When an order closes unpaid (cancelled, expired, or a request never invoiced): the address and phone about an hour later; {rp.contactAfterCloseDays ? `the name and email ${rp.contactAfterCloseDays} days after that, so you can still contact the buyer` : 'the name and email at the same time'}.</li>
+          <li>{rp.expiredInvoiceDays} days after an invoice runs out unpaid, the order is closed and its stock returns.</li>
           <li>Accounts and newsletter signups never confirmed: after {RETENTION.unconfirmedDays} days{mailConfigured(c.env) ? '' : ' (paused until email is set up, since nobody can confirm without it)'}.</li>
-          <li>This access log: after {Math.round(RETENTION.accessLogDays / 30)} months.</li>
+          <li>This access log and the activity log: after {rp.accessLogDays} days.</li>
         </ul>
+      </div>
+      </Annotated>
+      <Annotated id="pv-keep" title="How long to keep buyer details" about="The defaults keep as little as a shop needs. If your accounting or tax rules make you keep order records longer, set the periods here. Keep them no longer than the law requires.">
+      <div class="card">
+        <div class="field">
+          <label for="retain-delivered">After delivery (days)</label>
+          <input id="retain-delivered" type="number" name="retain_delivered_days" value={String(rp.afterDeliveryDays)} min="0" max={String(RETENTION_MAX_DAYS)} />
+          <span class="hint">Default {RETENTION_DEFAULTS.afterDeliveryDays}. 0 keeps them until you erase them by hand. Up to {RETENTION_MAX_DAYS} (10 years).</span>
+        </div>
+        <div class="field mt-12">
+          <label for="retain-shipped">After shipping, with no delivery scan (days)</label>
+          <input id="retain-shipped" type="number" name="retain_shipped_days" value={String(rp.afterShippingNoScanDays)} min="0" max={String(RETENTION_MAX_DAYS)} />
+          <span class="hint">Default {RETENTION_DEFAULTS.afterShippingNoScanDays}. 0 keeps them until you erase them by hand.</span>
+        </div>
+        <div class="field mt-12">
+          <label for="retain-contact">Name and email after an unpaid order closes (days)</label>
+          <input id="retain-contact" type="number" name="retain_closed_contact_days" value={String(rp.contactAfterCloseDays)} min="0" max={String(RETENTION_MAX_DAYS)} />
+          <span class="hint">Default {RETENTION_DEFAULTS.contactAfterCloseDays}, so you can still write to a buyer whose order slipped through. 0 erases them with the address.</span>
+        </div>
+        <div class="field mt-12">
+          <label for="retain-invoice">Close orders whose invoice ran out after (days)</label>
+          <input id="retain-invoice" type="number" name="retain_expired_invoice_days" value={String(rp.expiredInvoiceDays)} min="1" max="90" />
+          <span class="hint">Default {RETENTION_DEFAULTS.expiredInvoiceDays}. From 1 to 90.</span>
+        </div>
+        <div class="field mt-12">
+          <label for="retain-log">Access and activity logs (days)</label>
+          <input id="retain-log" type="number" name="retain_log_days" value={String(rp.accessLogDays)} min="30" max={String(RETENTION_MAX_DAYS)} />
+          <span class="hint">Default {RETENTION_DEFAULTS.accessLogDays}. From 30 to {RETENTION_MAX_DAYS}.</span>
+        </div>
       </div>
       </Annotated>
       <Annotated id="pv-exp" title="Unpaid order requests" about="Requests that never get an invoice hold stock and personal data. Expiring them returns both.">
@@ -230,7 +244,7 @@ r.get('/privacy', async (c) => {
         <div class="field">
           <label for="expire-order-requests-not-invoiced-within-hours">Expire order requests not invoiced within (hours)</label>
           <input id="expire-order-requests-not-invoiced-within-hours" type="number" name="reserved_expiry_hours" value={String(s.reserved_expiry_hours)} min="0" max="720" />
-          <span class="hint">Default 48 hours. 0 turns it off, and unpaid requests then hold their stock until you cancel them. Expired requests return their stock and are erased.</span>
+          <span class="hint">Default 48 hours. 0 turns it off, and unpaid requests then hold their stock until you cancel them. Expired requests return their stock and are erased as above.</span>
         </div>
       </div>
       </Annotated>
@@ -267,7 +281,7 @@ r.get('/activity', async (c) => {
     <div class="page-narrow">
       <PageHeader title="Activity log" back="/admin/settings" />
       <div class="card card-flush">
-        <div class="card-h" style="padding:14px 16px 10px"><h2>Changes</h2><span class="muted">Edits to products, discounts, collections, content, shipping and the theme · kept {Math.round(RETENTION.accessLogDays / 30)} months</span></div>
+        <div class="card-h" style="padding:14px 16px 10px"><h2>Changes</h2><span class="muted">Edits to products, discounts, collections, content, shipping and the theme · kept {retentionPolicy(c.var.settings).accessLogDays} days</span></div>
         <LogFilters action="/admin/settings/activity" who={log.who} q={log.q} names={log.names} />
         {log.rows.length ? (
           <table class="tbl">
@@ -288,8 +302,17 @@ r.get('/activity', async (c) => {
 r.post('/privacy', async (c) => {
   const f = await c.req.parseBody();
   const hours = Math.min(720, Math.max(0, int(f.reserved_expiry_hours, 0)));
-  await saveSettings(c.env.DB, { reserved_expiry_hours: hours });
+  const before = retentionPolicy(c.var.settings);
+  const patch: Partial<Settings> = { reserved_expiry_hours: hours };
+  for (const [key, [field, min, max]] of Object.entries(RETENTION_SETTINGS) as [RetentionSettingKey, (typeof RETENTION_SETTINGS)[RetentionSettingKey]][]) {
+    if (f[key] === undefined) continue;
+    patch[key] = Math.min(max, Math.max(min, int(f[key], before[field])));
+  }
+  await saveSettings(c.env.DB, patch);
   await logAccess(c, 'Changed order-request expiry', hours ? `${hours} h` : 'off');
+  const after = retentionPolicy({ ...c.var.settings, ...patch });
+  const changed = (Object.keys(after) as (keyof typeof after)[]).filter((k) => after[k] !== before[k]).map((k) => `${k} ${before[k]} → ${after[k]}`);
+  if (changed.length) await logAccess(c, 'Changed retention periods', changed.join(', '));
   flash(c, 'ok', 'Saved.');
   return c.redirect('/admin/settings/privacy', 303);
 });
@@ -315,24 +338,24 @@ r.get('/checkout', async (c) => {
         <form class="card" method="post" action="/admin/settings/checkout">
           <label class="check"><input type="checkbox" name="pay_signed_off" value="1" checked={!!s.pay_signed_off} /> I have reviewed these terms</label>
           <p class="hint">Shown below as "signed off". Leave it off while the numbers are still samples.</p>
-          <div class="field"><label for="pay-conf">Confirmations before shipping</label><input id="pay-conf" type="number" name="pay_confirmations" value={String(s.pay_confirmations)} min={R.confirmations[0]} max={R.confirmations[1]} required /><span class="hint">On-chain confirmations before a paid order may ship ({R.confirmations[0]}–{R.confirmations[1]}). Sets BTCPay's speed policy: now <span class="mono">{speedPolicy()}</span>.</span></div>
+          <div class="field"><label for="pay-conf">Confirmations before shipping</label><select id="pay-conf" name="pay_confirmations">{CONFIRMATION_CHOICES.map((n) => <option value={String(n)} selected={supportedConfirmations(s.pay_confirmations) === n}>{n}</option>)}</select><span class="hint">On-chain confirmations before a paid order may ship. These are the counts the payment app can wait for. Now: speed policy <span class="mono">{speedPolicy()}</span>.</span></div>
           <div class="field"><label for="pay-hours">Invoice window (hours)</label><input id="pay-hours" type="number" name="pay_invoice_hours" value={String(s.pay_invoice_hours)} min={R.invoiceHours[0]} max={R.invoiceHours[1]} required /><span class="hint">The BTC amount is fixed for this long. {R.invoiceHours[0]}–{R.invoiceHours[1]}.</span></div>
-          <div class="field"><label for="pay-over">Return overpayments from</label><input id="pay-over" type="text" inputmode="decimal" name="pay_overpay" value={centsToInput(s.pay_overpay_cents)} required /><span class="hint">In {CURRENCY}. An overpayment at or above this is returned minus the network fee, by hand in BTCPay.</span></div>
+          <div class="field"><label for="pay-over">Return overpayments from</label><input id="pay-over" type="text" inputmode="decimal" name="pay_overpay" value={centsToInput(s.pay_overpay_cents)} required /><span class="hint">In {CURRENCY}. An overpayment at or above this is returned minus the network fee, by hand (in BTCPay, or from your wallet with OpenTill).</span></div>
           <label class="check"><input type="checkbox" name="pay_auto_invoice" value="1" checked={!!s.pay_auto_invoice} /> Create the invoice at checkout</label>
-          <p class="hint">Off means you approve each order by hand: checkout takes order requests even before BTCPay is connected, the buyer is emailed at once that the request arrived (nothing is charged), and in Orders you approve it (quote shipping, create the invoice) or decline it (the buyer is emailed). Requests nobody approves release their stock after the expiry set in Settings → Privacy &amp; data.</p>
+          <p class="hint">Off means you approve each order by hand: checkout takes order requests even before a payment app (OpenTill or BTCPay Server) is connected, the buyer is emailed at once that the request arrived (nothing is charged), and in Orders you approve it (quote shipping, create the invoice) or decline it (the buyer is emailed). Requests nobody approves release their stock after the expiry set in Settings → Privacy &amp; data.</p>
           <div class="field"><label for="pay-exp">When an unpaid invoice expires</label><select id="pay-exp" name="pay_expiry_stock"><option value="release" selected={s.pay_expiry_stock !== 'hold'}>Give the stock back after the grace period</option><option value="hold" selected={s.pay_expiry_stock === 'hold'}>Keep the stock reserved and flag the order</option></select><span class="hint">A partial payment is never released automatically.</span></div>
           <div class="field"><label for="pay-grace">Grace period (minutes)</label><input id="pay-grace" type="number" name="pay_grace_minutes" value={String(s.pay_grace_minutes)} min={R.graceMinutes[0]} max={R.graceMinutes[1]} required /><span class="hint">Wait this long after expiry before releasing stock, so a payment that lands as the invoice expires still completes. 0 releases at once.</span></div>
           <div class="field"><label for="pay-rem">Reminder after (hours)</label><input id="pay-rem" type="number" name="pay_reminder_hours" value={String(s.pay_reminder_hours)} min={R.reminderHours[0]} max={R.reminderHours[1]} required /><span class="hint">One reminder email to an unpaid buyer. 0 turns it off; it must be shorter than the invoice window.</span></div>
           <button class="btn btn-primary" type="submit">Save payment terms</button>
-          <p class="hint mt-8">Status: {p.signedOff ? <span class="badge b-ok">Signed off</span> : <span class="badge b-bad">Not signed off</span>} · invoice expiry in BTCPay: {invoiceExpiryMinutes()} min · overpayments returned from {overpaymentThresholdLabel()}. Underpayments are flagged "Needs attention"; cancelling restores stock.</p>
+          <p class="hint mt-8">Status: {p.signedOff ? <span class="badge b-ok">Signed off</span> : <span class="badge b-bad">Not signed off</span>} · invoice expiry in the payment app: {invoiceExpiryMinutes()} min · overpayments returned from {overpaymentThresholdLabel()}. Underpayments are flagged "Needs attention"; cancelling restores stock.</p>
         </form>
       ) : (
         <div class="card">
           <p class="muted mt-0">Only the owner can change them.</p>
           <dl class="kv">
             <dt>Signed off</dt><dd>{p.signedOff ? <span class="badge b-ok">Yes</span> : <span class="badge b-bad">No</span>}</dd>
-            <dt>Invoice window</dt><dd>{p.invoiceExpiryHours} h → BTCPay expiration {invoiceExpiryMinutes()} min</dd>
-            <dt>Confirmations</dt><dd>{p.confirmationsBeforeShipment} → BTCPay speed policy <span class="mono">{speedPolicy()}</span></dd>
+            <dt>Invoice window</dt><dd>{p.invoiceExpiryHours} h → payment app expiration {invoiceExpiryMinutes()} min</dd>
+            <dt>Confirmations</dt><dd>{p.confirmationsBeforeShipment} → payment app speed policy <span class="mono">{speedPolicy()}</span></dd>
             <dt>Overpayment</dt><dd>returned from {overpaymentThresholdLabel()} (minus network fee)</dd>
           </dl>
         </div>
@@ -341,14 +364,16 @@ r.get('/checkout', async (c) => {
       <Annotated id="pay-btcpay" title="Payment app" about="The app that creates invoices and tells the shop when they are paid. OpenTill and BTCPay Server work side by side: choose the one you run. Changing it needs your password, is tested against the server first, and every owner is emailed.">
       <div class="card">
         <p class="mt-0">{connected ? <>{app.label}: <span class="badge b-ok">Connected</span> {fromAdmin ? <span class="badge b-info">Saved here</span> : <span class="badge">Worker config</span>}</> : <span class="badge b-bad">Not connected: checkout cannot create invoices yet</span>}</p>
-        <div class="row" role="list">
+        {/* The cards are the choice itself: radios of the owner's form below, which holds the fields for the chosen app. */}
+        <fieldset class="row" style="border:0;padding:0;margin:0 0 12px;align-items:stretch" disabled={!isOwner}>
+          <legend class="sr-only">Payment app</legend>
           {PAYMENT_APPS.map((a) => (
-            <div class="card" role="listitem" style="flex:1 1 240px;margin:0 0 12px">
-              <h3 class="mb-4">{a.label}{connected && a.id === app.id ? <> <span class="badge b-ok">In use</span></> : null}</h3>
-              <p class="muted mt-0">{a.about}</p>
-            </div>
+            <label class="radio-card" style="flex:1 1 240px;margin:0">
+              <input type="radio" name="app" value={a.id} form="pay-app" checked={a.id === app.id} />
+              <div><b>{a.label}</b>{connected && a.id === app.id ? <> <span class="badge b-ok">In use</span></> : null}<div class="muted">{a.about}</div></div>
+            </label>
           ))}
-        </div>
+        </fieldset>
         <dl class="kv">
           <dt>Server</dt><dd class="mono">{c.env.BTCPAY_URL || '—'}</dd>
           <dt>Store ID</dt><dd class="mono">{c.env.BTCPAY_STORE_ID || '—'}</dd>
@@ -358,19 +383,14 @@ r.get('/checkout', async (c) => {
           <dt>Payment methods</dt><dd>{c.env.BTCPAY_PAYMENT_METHODS ? <span class="mono">{c.env.BTCPAY_PAYMENT_METHODS}</span> : <span class="muted">store default — keep Lightning off (policy is on-chain only)</span>}</dd>
         </dl>
         {c.var.admin!.role === 'owner' ? (
-          <form method="post" action="/admin/settings/checkout/btcpay" class="mt-16" autocomplete="off">
-            <h3 class="mb-8">Connect or change the app</h3>
-            <fieldset class="field" style="border:0;padding:0;margin:0 0 12px">
-              <legend class="fw-6">App</legend>
-              {PAYMENT_APPS.map((a) => <label class="check"><input type="radio" name="app" value={a.id} checked={a.id === app.id} /> {a.label}</label>)}
-              <span class="hint">Switching app means entering the new app's server address, store id, API key and webhook secret below. The old values belong to the other app.</span>
-            </fieldset>
+          <form id="pay-app" method="post" action="/admin/settings/checkout/btcpay" class="mt-16" autocomplete="off" aria-label="Payment app connection">
+            <p class="hint mt-0">To switch app, select it above and enter its server address, store id, API key and webhook secret here. The old values belong to the other app.</p>
             <p class="hint mt-0">Leave a field empty to keep its current value (a new server address needs its API key and webhook secret entered again). Before anything is saved, Bitpify asks the server whether the key belongs to this store and may create, read and cancel invoices. Keys are stored encrypted and never shown again. Every owner is emailed when this changes.</p>
             <div class="field"><label for="bp-url">Server address</label><input id="bp-url" type="text" name="BTCPAY_URL" placeholder="https://pay.yourshop.com" maxlength={200} /></div>
             <div class="field"><label for="bp-store">Store ID</label><input id="bp-store" type="text" name="BTCPAY_STORE_ID" maxlength={64} /><span class="hint">{PAYMENT_APPS.map((a) => `${a.short}: ${a.where.store}`).join(' ')}</span></div>
             <div class="field"><label for="bp-key">API key</label><input id="bp-key" type="password" name="BTCPAY_API_KEY" maxlength={130} /><span class="hint">{PAYMENT_APPS.map((a) => `${a.short}: ${a.where.key}`).join(' ')}</span></div>
             <div class="field"><label for="bp-wh">Webhook secret</label><input id="bp-wh" type="password" name="BTCPAY_WEBHOOK_SECRET" maxlength={200} /><span class="hint">The secret of the webhook in your payment app that points at the Webhook URL above, for all invoice events. The app cannot confirm it for us: if it is wrong, webhooks are refused and payments are picked up by the periodic check instead.</span></div>
-            {unpaid ? <label class="check"><input type="checkbox" name="ack" value="1" /> {unpaid} unpaid {unpaid === 1 ? 'invoice was' : 'invoices were'} created on the current store. If I change the server or the store id, their payments will not update here and I will handle them in BTCPay.</label> : null}
+            {unpaid ? <label class="check"><input type="checkbox" name="ack" value="1" /> {unpaid} unpaid {unpaid === 1 ? 'invoice was' : 'invoices were'} created on the current store. If I change the server or the store id, their payments will not update here and I will handle them in the payment app.</label> : null}
             <ConfirmPassword c={c} id="bp-pw" about="This decides where buyers pay. Every owner is emailed when it changes, and the change is logged without the values."
               actions={<div class="row" style="gap:8px"><button class="btn btn-primary" type="submit" name="action" value="save">Test and save</button><button class="btn" type="submit" name="action" value="test">Test only</button></div>}>
               {needsCode ? <div class="field"><label for="bp-code">Authenticator code</label><input id="bp-code" type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength={12} /><span class="hint">Needed to save. Not needed for "Test only".</span></div> : null}
@@ -380,7 +400,7 @@ r.get('/checkout', async (c) => {
         {c.var.admin!.role === 'owner' && fromAdmin ? (
           <form method="post" action="/admin/settings/checkout/btcpay/reset" class="mt-16">
             <p class="hint mt-0">Go back to the values in the Worker configuration (the saved ones are deleted).</p>
-            {unpaid ? <label class="check"><input type="checkbox" name="ack" value="1" /> {unpaid} unpaid {unpaid === 1 ? 'invoice was' : 'invoices were'} created on the current store; I will handle {unpaid === 1 ? 'it' : 'them'} in BTCPay.</label> : null}
+            {unpaid ? <label class="check"><input type="checkbox" name="ack" value="1" /> {unpaid} unpaid {unpaid === 1 ? 'invoice was' : 'invoices were'} created on the current store; I will handle {unpaid === 1 ? 'it' : 'them'} in the payment app.</label> : null}
             <ConfirmPassword c={c} id="bp-pw2" about="Buyers will pay through the payment app set in the Worker configuration again."
               actions={<button class="btn btn-danger" type="submit" data-confirm="Delete the saved connection and use the Worker configuration again?">Use the Worker configuration</button>}>
               {needsCode ? <div class="field"><label for="bp-code2">Authenticator code</label><input id="bp-code2" type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength={12} /></div> : null}
@@ -503,7 +523,7 @@ r.post('/checkout/btcpay', async (c) => {
   }
   if (action === 'save' && identityChanged && f.ack !== '1') {
     const n = await unpaidInvoices(c);
-    if (n) return fail(`${n} unpaid ${n === 1 ? 'invoice was' : 'invoices were'} created on the current store: tick the box to confirm you will handle ${n === 1 ? 'it' : 'them'} in BTCPay.`);
+    if (n) return fail(`${n} unpaid ${n === 1 ? 'invoice was' : 'invoices were'} created on the current store: tick the box to confirm you will handle ${n === 1 ? 'it' : 'them'} in the payment app.`);
   }
 
   // Every outbound test counts (6 per 15 minutes); check and record sit together, right before the request leaves.
@@ -543,7 +563,7 @@ r.post('/checkout/btcpay/reset', async (c) => {
   const e2 = await stepUp(c, f.code);
   if (e2) { flash(c, 'err', e2); return c.redirect('/admin/settings/checkout', 303); }
   const open = await unpaidInvoices(c);
-  if (open && f.ack !== '1') { flash(c, 'err', `${open} unpaid ${open === 1 ? 'invoice was' : 'invoices were'} created on the current store: tick the box to confirm you will handle ${open === 1 ? 'it' : 'them'} in BTCPay.`); return c.redirect('/admin/settings/checkout', 303); }
+  if (open && f.ack !== '1') { flash(c, 'err', `${open} unpaid ${open === 1 ? 'invoice was' : 'invoices were'} created on the current store: tick the box to confirm you will handle ${open === 1 ? 'it' : 'them'} in the payment app.`); return c.redirect('/admin/settings/checkout', 303); }
   await c.env.DB.prepare(`DELETE FROM integration_secrets WHERE name IN (${BTCPAY_NAMES.map(() => '?').join(',')})`).bind(...BTCPAY_NAMES).run();
   forgetSecrets();
   await saveSettings(c.env.DB, { payment_app: '' });
@@ -570,7 +590,7 @@ r.post('/checkout', async (c) => {
     pay_reminder_hours: int(f.pay_reminder_hours, NaN),
   };
   const out = (n: number, [lo, hi]: readonly [number, number]) => !Number.isInteger(n) || n < lo || n > hi;
-  const problem = out(v.pay_confirmations, R.confirmations) ? 'Confirmations are outside their range.'
+  const problem = !(CONFIRMATION_CHOICES as readonly number[]).includes(v.pay_confirmations) ? 'Choose 0, 1, 2 or 6 confirmations.'
     : out(v.pay_invoice_hours, R.invoiceHours) ? 'The invoice window is outside its range.'
     : out(v.pay_overpay_cents, R.overpayCents) ? 'Enter the overpayment threshold as an amount, such as 5.00.'
     : out(v.pay_grace_minutes, R.graceMinutes) ? 'The grace period is outside its range.'
@@ -742,7 +762,7 @@ r.post('/checkout-text', async (c) => {
 /** The key forms are grouped by what they do, so the page reads as three cards, not one per vendor. */
 const KEY_CATEGORIES: { title: string; about: string; groups: string[] }[] = [
   { title: 'Email', about: 'Invoices, payment and shipping notices, account emails and the newsletter.', groups: ['email'] },
-  { title: 'Order alerts', about: 'Pings to you when an order request arrives, is paid or has a payment problem.', groups: ['ntfy', 'telegram'] },
+  { title: 'Order alerts', about: 'Emails to you when an order request arrives, is paid or has a payment problem. They go out once Email (Resend) is connected; ntfy and Telegram are optional extra channels.', groups: ['alerts', 'ntfy', 'telegram'] },
   { title: 'Parcel tracking', about: 'Bitpify checks the carrier and records delivery. A parcel is tracked when it ships with that carrier id. InPost needs no key: use the carrier id inpost.', groups: ['tracking', 'dhl', 'ukrposhta'] },
   { title: 'Translation', about: 'Drafts of your products, pages and policies in the other languages the shop sells in. Each draft is marked as a machine translation until someone checks it.', groups: ['translate'] },
 ];
@@ -762,7 +782,8 @@ const IntegrationForms = ({ c, saved }: { c: Context<AppEnv>; saved: string[] })
           <h3 class="fw-6" style="margin:0">{cat.title}</h3>
           <div class="hint">{cat.about}</div>
           {cat.groups.map((id) => SECRET_GROUPS.find((g) => g.id === id)).filter((g): g is NonNullable<typeof g> => !!g).map((g) => {
-            const connected = g.fields.filter((f) => !f.optional).every((f) => have(f.name));
+            // Email alerts need nothing of their own: they are on once the Resend key is.
+            const connected = g.id === 'alerts' ? have('RESEND_API_KEY') : g.fields.filter((f) => !f.optional).every((f) => have(f.name));
             return (
               <fieldset class="key-group">
                 <legend><span class="fw-6">{g.title}</span> {connected ? <span class="badge b-ok">Connected</span> : <span class="badge">Not set</span>}</legend>
@@ -895,6 +916,16 @@ r.get('/emails', async (c) => {
   return render(c, 'Email templates', 'settings', (
     <form class="page" method="post" action="/admin/settings/emails">
       <PageHeader title="Email templates" back="/admin/settings" sub="Reword what buyers read. The order table, pay and tracking buttons and links are always included." />
+      <Annotated id="tpl-look" title="Look" about="Applies to every email the shop sends: order emails, account emails and Bitpify Email campaigns.">
+      <div class="card">
+        <div class="field"><label for="email-logo">Logo in the top bar</label><input id="email-logo" type="text" name="email_logo" maxlength={500} value={c.var.settings.email_logo} placeholder="/site/logo.png" />
+          <span class="hint">A picture on your site (/site/… or /media/…) or an https address. The top bar is black, so use a light logo. PNG works in every inbox; some desktop mail apps don't show WebP. Leave empty to show the shop's name.</span></div>
+        <div class="field mt-12"><label for="email-style">Colours</label><select id="email-style" name="email_style">
+          <option value="light" selected={emailStyle(c.var.settings.email_style) === 'light'}>Light: white card on grey</option>
+          <option value="dark" selected={emailStyle(c.var.settings.email_style) === 'dark'}>Dark: black, light text, orange headings</option>
+        </select><span class="hint">Most inboxes show it as set. A few apps may still adjust colours in their own dark mode.</span></div>
+      </div>
+      </Annotated>
       {TEMPLATE_KEYS.map((k) => {
         const t = TEMPLATES[k];
         const mine = custom[k];
@@ -919,6 +950,8 @@ r.get('/emails', async (c) => {
 
 r.post('/emails', async (c) => {
   const f = await c.req.parseBody();
+  const logo = cleanEmailLogo(f.email_logo);
+  if (logo === null) { flash(c, 'err', 'Logo: use a picture on your site (/site/… or /media/…) or an https address.'); return c.redirect('/admin/settings/emails', 303); }
   const out: Custom = {};
   for (const k of TEMPLATE_KEYS) {
     const subject = str(f[`${k}_subject`], SUBJECT_MAX).replace(/[\r\n]+/g, ' ').trim();
@@ -928,7 +961,10 @@ r.post('/emails', async (c) => {
     if (subject === TEMPLATES[k].subject && !body) continue;
     if (subject || body) out[k] = { ...(subject ? { subject } : {}), ...(body ? { body } : {}) };
   }
-  await saveSettings(c.env.DB, { email_templates: Object.keys(out).length ? JSON.stringify(out) : '' });
+  const style = emailStyle(f.email_style);
+  const s0 = c.var.settings;
+  await saveSettings(c.env.DB, { email_templates: Object.keys(out).length ? JSON.stringify(out) : '', email_logo: logo, email_style: style });
+  if (s0.email_logo !== logo || emailStyle(s0.email_style) !== style) await logActivity(c, `Email look: ${style}${logo ? ', with a logo' : ', no logo'}`);
   flash(c, 'ok', 'Email templates saved. New emails use them straight away.');
   return c.redirect('/admin/settings/emails', 303);
 });
@@ -1263,6 +1299,14 @@ r.post('/staff/add', async (c) => {
   const email = str(f.email, 254).toLowerCase();
   const pw = String(f.password || '');
   if (!isEmail(email) || pw.length < 12) { flash(c, 'err', 'Valid email and 12+ character password required.'); return c.redirect('/admin/settings/staff', 303); }
+  const cap = maxStaff(c.env);
+  if (cap !== null) {
+    const n = (await c.env.DB.prepare("SELECT COUNT(*) AS n FROM cms_admins WHERE role != 'owner'").first<{ n: number }>())?.n ?? 0;
+    if (n >= cap) {
+      flash(c, 'err', cap === 0 ? 'Your plan does not include staff accounts. Move to a larger plan to add staff.' : `Your plan includes ${cap} staff account${cap === 1 ? '' : 's'}, and all are in use. Remove one, or move to a larger plan.`);
+      return c.redirect('/admin/settings/staff', 303);
+    }
+  }
   const perms = serializePermissions(formPermissions(f));
   try {
     const id = newId();

@@ -533,6 +533,88 @@ function safeUrl(u) {
     }, function () { /* clipboard refused: the code stays selectable */ });
   });
 
+  // ── Code block tabs: show the panel of the tab that was pressed (arrow keys, Home and End move between tabs) ──
+  function showCodeTab(tab) {
+    var box = tab.closest('[data-code-tabs]');
+    if (!box) return;
+    var i = tab.getAttribute('data-code-tab');
+    box.querySelectorAll('[data-code-tab]').forEach(function (t) {
+      var on = t === tab;
+      t.setAttribute('aria-selected', on ? 'true' : 'false');
+      t.tabIndex = on ? 0 : -1;
+    });
+    box.querySelectorAll('[data-code-panel]').forEach(function (p) { p.hidden = p.getAttribute('data-code-panel') !== i; });
+  }
+  // Without script every panel is shown one under the other; with it, only the chosen one.
+  function setupCodeTabs() {
+    document.querySelectorAll('[data-code-tabs]:not(.live)').forEach(function (box) {
+      box.classList.add('live');
+      var first = Array.prototype.find.call(box.querySelectorAll('[data-code-tab]'), function (t) { return t.style.display !== 'none'; });
+      if (first) showCodeTab(first);
+    });
+  }
+  setupCodeTabs();
+  window.addEventListener('bitpify:rerender', setupCodeTabs);
+  document.addEventListener('click', function (e) {
+    var tab = e.target.closest && e.target.closest('[data-code-tab]');
+    if (tab) showCodeTab(tab);
+  });
+  document.addEventListener('keydown', function (e) {
+    var tab = e.target.closest && e.target.closest('[data-code-tab]');
+    if (!tab || e.altKey || e.ctrlKey || e.metaKey) return;
+    var all = Array.prototype.slice.call(tab.closest('[data-code-tabs]').querySelectorAll('[data-code-tab]'));
+    var at = all.indexOf(tab), to = -1;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') to = (at + 1) % all.length;
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') to = (at - 1 + all.length) % all.length;
+    else if (e.key === 'Home') to = 0;
+    else if (e.key === 'End') to = all.length - 1;
+    if (to < 0) return;
+    e.preventDefault();
+    all[to].focus();
+    showCodeTab(all[to]);
+  });
+
+  // ── Light/dark switch: the choice is kept in this browser only ───────────
+  (function () {
+    var btn = document.querySelector('[data-mode-toggle]');
+    if (!btn) return;
+    var root = document.documentElement;
+    function apply(alt) {
+      if (alt) root.setAttribute('data-mode', 'alt'); else root.removeAttribute('data-mode');
+      btn.setAttribute('aria-pressed', alt ? 'true' : 'false');
+    }
+    try { apply(localStorage.getItem('bitpifyMode') === 'alt'); } catch (e) { apply(false); }
+    btn.addEventListener('click', function () {
+      var alt = root.getAttribute('data-mode') !== 'alt';
+      apply(alt);
+      try { if (alt) localStorage.setItem('bitpifyMode', 'alt'); else localStorage.removeItem('bitpifyMode'); } catch (e) { /* storage off: the choice lasts for this page only */ }
+    });
+  })();
+
+  // ── Feature grid: filter buttons by tag, and arrows for the scrolling row ──
+  function setupFeatureGrids() {
+    document.querySelectorAll('[data-fgrid]:not(.live)').forEach(function (box) {
+      box.classList.add('live');
+      var items = box.querySelector('.t-fgrid-list');
+      var list = box.querySelector('.t-fgrid-scroll') || items;
+      if (!items) return;
+      box.querySelectorAll('[data-fgrid-tag]').forEach(function (chip) {
+        chip.addEventListener('click', function () {
+          var tag = chip.getAttribute('data-fgrid-tag');
+          box.querySelectorAll('[data-fgrid-tag]').forEach(function (c) { c.setAttribute('aria-pressed', c === chip ? 'true' : 'false'); });
+          items.querySelectorAll('.t-fcard').forEach(function (card) { card.hidden = tag !== '' && card.getAttribute('data-tag') !== tag; });
+          list.scrollLeft = 0;
+        });
+      });
+      var step = function (dir) { list.scrollBy({ left: dir * Math.max(240, list.clientWidth * 0.8), behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }); };
+      var prev = box.querySelector('[data-fgrid-prev]'), next = box.querySelector('[data-fgrid-next]');
+      if (prev) prev.addEventListener('click', function () { step(-1); });
+      if (next) next.addEventListener('click', function () { step(1); });
+    });
+  }
+  setupFeatureGrids();
+  window.addEventListener('bitpify:rerender', setupFeatureGrids);
+
   // ── Video sections: YouTube and Vimeo load only after the visitor presses play ──
   document.addEventListener('click', function (e) {
     var btn = e.target.closest && e.target.closest('[data-video-play]');

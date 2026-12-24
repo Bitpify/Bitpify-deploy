@@ -2,6 +2,7 @@
 // Copyright (C) 2026 MrCryptHODL, trading as Bitpify.com, and the Bitpify contributors.
 
 /** @jsxImportSource hono/jsx */
+import { retentionPolicy } from '../../core/retentionPolicy';
 import { quoteShipping } from '../../core/shipping';
 import { formatShipDate, readBackorderDates, today } from '../../core/backorders';
 import { formatRate, loadTaxRates, orderVatForCountry, stampOrderVat, taxMode } from '../../core/vat';
@@ -23,7 +24,7 @@ import {
   refreshFromBtcpay, sendInvoice, updateMeta,
 } from '../../lib/orders';
 import { defaultShipping } from '../../lib/settings';
-import { createOrderId, loadProducts, paymentPolicy, productImageUrl, readAllStock, reserveOrder, StockError } from '../../lib/site';
+import { CURRENCY, createOrderId, loadProducts, paymentPolicy, productImageUrl, readAllStock, reserveOrder, StockError } from '../../lib/site';
 import { hasLiveTracking, refreshTracking } from '../../lib/tracking';
 import { creditOn } from '../../lib/credit';
 import { cardsOfOrder } from '../../lib/giftcards';
@@ -249,8 +250,8 @@ r.get('/new', async (c) => {
         </div>
         <div class="card">
           <h2 class="mb-12">Next step</h2>
-          <label class="radio-card"><input type="radio" name="next" value="request" checked /><div><b>Save as order request</b><div class="muted">Then quote shipping and send the BTCPay invoice from the order page.</div></div></label>
-          {isOwner(c.var.admin) ? <label class="radio-card"><input type="radio" name="next" value="paid" /><div><b>Already paid</b><div class="muted">Paid outside BTCPay — marks it paid right away.</div></div></label> : null}
+          <label class="radio-card"><input type="radio" name="next" value="request" checked /><div><b>Save as order request</b><div class="muted">Then quote shipping and send the invoice from the order page.</div></div></label>
+          {isOwner(c.var.admin) ? <label class="radio-card"><input type="radio" name="next" value="paid" /><div><b>Already paid</b><div class="muted">Paid outside the payment app — marks it paid right away.</div></div></label> : null}
           <button class="btn btn-primary btn-block mt-8" type="submit">Create order</button>
         </div>
       </div>
@@ -293,7 +294,7 @@ r.post('/new', async (c) => {
   ), dmMode);
   await updateMeta(c.env.DB, id, {}, 'admin');
   await addEvent(c.env.DB, id, 'system', `Order created by ${who(c)} — stock reserved`, who(c));
-  if (f.next === 'paid') await markPaid(c.env, c.var.settings, (await getOrder(c.env.DB, id))!, 'paid outside BTCPay', who(c));
+  if (f.next === 'paid') await markPaid(c.env, c.var.settings, (await getOrder(c.env.DB, id))!, 'paid outside the payment app', who(c));
   flash(c, 'ok', `Order ${id} created.`);
   return c.redirect(`/admin/orders/${id}`, 303);
 });
@@ -349,7 +350,7 @@ r.get('/:id', async (c) => {
 
       {links.replaces ? <div class="notice"><b>Exchange:</b><span> this order replaces items returned from <a class="mono" href={`/admin/orders/${links.replaces}`}>{links.replaces}</a>. It ships free of charge{o.status === 'awaiting_payment' || o.status === 'reserved' ? ', once the difference is paid' : ''}.</span></div> : null}
       {o.preorder_note ? <div class="notice"><b>Pre-order:</b> {o.preorder_note}. Ship when ready; a part shipment keeps the order open.</div> : null}
-      {o.flag === 'needs_attention' ? <Banner tone="err" title="Needs attention.">{o.flag_note || 'Check this order in BTCPay.'}</Banner> : null}
+      {o.flag === 'needs_attention' ? <Banner tone="err" title="Needs attention.">{o.flag_note || 'Check this order in your payment app.'}</Banner> : null}
 
       <div class="cols">
         <div>
@@ -495,9 +496,9 @@ r.get('/:id', async (c) => {
             {canSendInvoice(o) && btcpayReady(c.env) ? (
               <form method="post" action={`/admin/orders/${o.id}/invoice`} class="card-section">
                 <h3 class="mb-4">{o.status === 'reserved' ? (paymentPolicy.autoInvoice === false ? 'Approve: quote shipping & send the invoice' : 'Quote shipping & send the invoice') : 'Send a new invoice'}</h3>
-                <p class="muted">{app.short} invoice in EUR, on-chain, valid {policy.invoiceExpiryHours} h, paid after {policy.confirmationsBeforeShipment} confirmations.</p>
+                <p class="muted">{app.short} invoice in {o.currency || CURRENCY}, on-chain, valid {policy.invoiceExpiryHours} h, paid after {policy.confirmationsBeforeShipment} confirmations.</p>
                 <div class="row">
-                  <div class="field"><label>Shipping (€) to {o.buyer_country}</label><input type="text" name="shipping" value={centsToInput(shipDefault)} inputmode="decimal" required /></div>
+                  <div class="field"><label>Shipping ({o.currency || CURRENCY}) to {o.buyer_country}</label><input type="text" name="shipping" value={centsToInput(shipDefault)} inputmode="decimal" required /></div>
                   <div class="field"><label>&nbsp;</label><label class="check" style="height:36px;align-items:center"><input type="checkbox" name="email" value="1" checked /> Email it to {o.buyer_email}</label></div>
                 </div>
                 <button class="btn btn-primary" type="submit">{o.status === 'reserved' && paymentPolicy.autoInvoice === false ? `Approve and create ${app.short} invoice` : `Create ${app.short} invoice`}</button>
@@ -537,15 +538,15 @@ r.get('/:id', async (c) => {
               <div class="card-section hstack">
                 <form class="inline" method="post" action={`/admin/orders/${o.id}/recheck`}><button class="btn" type="submit">Re-check payment</button></form>
                 {o.flag !== 'invoice_expired' && !awaitingApproval(o) ? <form class="inline" method="post" action={`/admin/orders/${o.id}/resend`}><button class="btn" type="submit">Email invoice again</button></form> : null}
-                <form class="inline right" method="post" action={`/admin/orders/${o.id}/mark-paid`} data-confirm="Mark as paid? Only if the money arrived (checked in BTCPay or paid outside it). The buyer gets a confirmation email.">
+                <form class="inline right" method="post" action={`/admin/orders/${o.id}/mark-paid`} data-confirm="Mark as paid? Only if the money arrived (checked in your payment app or paid outside it). The buyer gets a confirmation email.">
                   <button class="btn btn-primary" type="submit">Mark as paid</button>
                 </form>
               </div>
             ) : null}
             {o.status === 'reserved' ? (
               <div class="card-section">
-                <form class="inline" method="post" action={`/admin/orders/${o.id}/mark-paid`} data-confirm="Mark as paid without a BTCPay invoice? Only if the money already arrived another way.">
-                  <button class="btn btn-plain" type="submit">Mark as paid (outside BTCPay)</button>
+                <form class="inline" method="post" action={`/admin/orders/${o.id}/mark-paid`} data-confirm="Mark as paid without an invoice? Only if the money already arrived another way.">
+                  <button class="btn btn-plain" type="submit">Mark as paid (outside the payment app)</button>
                 </form>
               </div>
             ) : null}
@@ -587,7 +588,7 @@ r.get('/:id', async (c) => {
             <h2 class="mb-8">Customer</h2>
             {o.pii_erased_at ? <div class="fw-6">Erased buyer</div> : <a href={`/admin/customers/view?k=${o.buyer_email_idx ?? ""}`} style="font-weight:600">{o.buyer_name}</a>}
             <div class="muted">{prior?.n ?? 0} paid order{prior?.n === 1 ? '' : 's'} · {account ? (account.email_verified_at ? 'has account' : 'account (unverified)') : 'no account'}</div>
-            <div class="card-section"><h3 class="mb-4">Contact</h3>{o.pii_erased_at ? <span class="muted">Erased</span> : <a href={`mailto:${o.buyer_email}`}>{o.buyer_email}</a>}</div>
+            <div class="card-section"><h3 class="mb-4">Contact</h3>{o.pii_erased_at ? <span class="muted">Erased</span> : <a href={`mailto:${o.buyer_email}`}>{o.buyer_email}</a>}{!o.pii_erased_at && o.shipping_erased_at ? <div class="hint">Kept until {fmtDate(o.shipping_erased_at + retentionPolicy(s).contactAfterCloseDays * 86_400_000, false)} so you can contact the buyer, then erased.</div> : null}</div>
             {pickup ? (
               <div class="card-section">
                 <h3 class="mb-4">Pickup</h3>
@@ -596,12 +597,12 @@ r.get('/:id', async (c) => {
                 {pickup.instructions ? <div class="muted" style="white-space:pre-wrap">{pickup.instructions}</div> : null}
                 {o.pickup_code ? <div class="mt-8">Pickup code <code class="pickup-code">{o.pickup_code}</code></div> : null}
                 <p class="hint">The buyer sees the address and the pickup code only once the order is paid.</p>
-                {!o.pii_erased_at ? <div class="spread mt-8"><span>{o.buyer_name}{o.buyer_phone ? <span class="muted"> · {o.buyer_phone}</span> : null}</span><a href={`/admin/orders/${o.id}/address`} style="font-size:13px">Edit</a></div> : <p class="muted">Erased {fmtDate(o.pii_erased_at, false)}</p>}
+                {!o.pii_erased_at && !o.shipping_erased_at ? <div class="spread mt-8"><span>{o.buyer_name}{o.buyer_phone ? <span class="muted"> · {o.buyer_phone}</span> : null}</span><a href={`/admin/orders/${o.id}/address`} style="font-size:13px">Edit</a></div> : <p class="muted">Erased {fmtDate((o.shipping_erased_at ?? o.pii_erased_at)!, false)}</p>}
               </div>
             ) : (
               <div class="card-section">
-                <div class="spread mb-4"><h3>{o.shipping_kind === 'locker' ? 'Locker or parcel shop' : 'Shipping address'}</h3>{!o.pii_erased_at ? <a href={`/admin/orders/${o.id}/address`} style="font-size:13px">Edit</a> : null}</div>
-                {o.pii_erased_at ? <p class="muted">Erased {fmtDate(o.pii_erased_at, false)}</p> : o.shipping_kind === 'locker' ? (
+                <div class="spread mb-4"><h3>{o.shipping_kind === 'locker' ? 'Locker or parcel shop' : 'Shipping address'}</h3>{!o.pii_erased_at && !o.shipping_erased_at ? <a href={`/admin/orders/${o.id}/address`} style="font-size:13px">Edit</a> : null}</div>
+                {o.pii_erased_at || o.shipping_erased_at ? <p class="muted">Erased {fmtDate((o.shipping_erased_at ?? o.pii_erased_at)!, false)}</p> : o.shipping_kind === 'locker' ? (
                   <div style="line-height:1.6"><div>{o.buyer_name}</div><div class="mono">{o.buyer_locker || '—'}</div><div>{o.buyer_country}</div>{o.buyer_phone ? <div class="muted">{o.buyer_phone}</div> : null}</div>
                 ) : <AddressBlock a={orderAddress(o)} />}
               </div>
@@ -621,7 +622,7 @@ r.get('/:id', async (c) => {
                 </div>
               ) : null}
               {o.status === 'paid' ? (
-                <form method="post" action={`/admin/orders/${o.id}/close`} data-confirm="Cancel a PAID order? Refund it in BTCPay yourself (Invoice → Issue refund).">
+                <form method="post" action={`/admin/orders/${o.id}/close`} data-confirm="Cancel a PAID order? Refund it yourself: in BTCPay (Invoice → Issue refund), or from your own wallet if you use OpenTill.">
                   <label class="check mb-8"><input type="checkbox" name="restock" value="1" checked /> Put the items back in stock</label>
                   <button class="btn btn-critical" type="submit" name="to" value="cancelled">Cancel paid order</button>
                 </form>
@@ -630,8 +631,8 @@ r.get('/:id', async (c) => {
                 <form method="post" action={`/admin/orders/${o.id}/clear-flag`}><button class="btn" type="submit">Mark attention item resolved</button></form>
               ) : null}
               {!o.pii_erased_at && (o.delivered_at || o.status === 'cancelled' || o.status === 'expired') ? (
-                <form method="post" action={`/admin/orders/${o.id}/erase`} data-confirm="Erase name, phone and address from this order? This can't be undone.">
-                  <button class="btn btn-plain" type="submit">Erase shipping details (privacy)</button>
+                <form method="post" action={`/admin/orders/${o.id}/erase`} data-confirm="Erase name, email, phone and address from this order now? This can't be undone.">
+                  <button class="btn btn-plain" type="submit">Erase buyer details now (privacy)</button>
                 </form>
               ) : null}
             </div>
@@ -709,7 +710,7 @@ r.post('/:id/invoice', async (c) => {
     if (fresh.status === 'paid' && !fresh.btcpay_invoice_id) flash(c, 'ok', 'The balance covers this order: it is marked as paid and needs no invoice.');
     else flash(c, 'ok', `Invoice for ${money(bitcoinDue(fresh))} created${f.email ? ` and emailed to ${o.buyer_email}` : ''}.`);
   } catch (e: any) {
-    flash(c, 'err', `BTCPay: ${String(e?.message || e).slice(0, 200)}`);
+    flash(c, 'err', `Payment app: ${String(e?.message || e).slice(0, 200)}`);
   }
   return back(c, o.id);
 });
@@ -733,7 +734,7 @@ r.post('/:id/resend', async (c) => {
 r.post('/:id/recheck', async (c) => {
   const o = await load(c); if (!o) return c.notFound();
   const after = await refreshFromBtcpay(c.env, c.var.settings, o, 0);
-  flash(c, 'ok', `BTCPay says: ${after.invoice_status ?? 'unknown'}.`);
+  flash(c, 'ok', `Payment app says: ${after.invoice_status ?? 'unknown'}.`);
   return back(c, o.id);
 });
 
@@ -866,7 +867,7 @@ r.post('/:id/close', async (c) => {
   const to = f.to === 'expired' ? 'expired' : 'cancelled';
   if (o.status === 'paid' && await pendingChange(c.env.DB, o.id)) { flash(c, 'err', CHANGE_WAITS); return back(c, o.id); }
   const ok = await closeOrder(c.env, o, to, !!f.restock, who(c));
-  flash(c, ok ? 'ok' : 'err', ok ? (o.status === 'paid' ? (o.tender_cents ? 'Cancelled. Part of it was paid from a balance: refund it from this page.' : 'Cancelled. Refund it in BTCPay (Invoice → Issue refund).') : `Order ${to}; stock restored.`) : 'Nothing changed — the order moved on meanwhile.');
+  flash(c, ok ? 'ok' : 'err', ok ? (o.status === 'paid' ? (o.tender_cents ? 'Cancelled. Part of it was paid from a balance: refund it from this page.' : 'Cancelled. Refund it yourself: in BTCPay (Invoice → Issue refund), or from your own wallet if you use OpenTill.') : `Order ${to}; stock restored.`) : 'Nothing changed — the order moved on meanwhile.');
   return back(c, o.id);
 });
 

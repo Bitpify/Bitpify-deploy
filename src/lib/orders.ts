@@ -15,7 +15,7 @@
  * Everything extra (shipping quote, BTCPay invoice, tracking, flags) is in
  * cms_order_meta.
  */
-import { eidx, openOrder } from './pii';
+import { eidx, openOrder, sealOrderPii } from './pii';
 import type { Env, Flag, Issue, OrderLine, OrderView, Settings } from '../types';
 import { getInvoice, getPaymentTxids, type Invoice } from './btcpay';
 import { hmacSha256Hex, timingSafeEqual } from './crypto';
@@ -45,7 +45,7 @@ const META_COLS = `m.source, m.shipping_cents, m.invoice_total_cents, m.btcpay_i
   COALESCE(m.issue, '') AS issue, COALESCE(m.issue_invoice, '') AS issue_invoice, m.issue_at, m.issue_resolved_at, COALESCE(m.issue_resolution, '') AS issue_resolution, COALESCE(m.issue_payout_link, '') AS issue_payout_link,
   COALESCE(m.tracking_carrier, '') AS tracking_carrier, COALESCE(m.tracking_number, '') AS tracking_number,
   COALESCE(m.tracking_status, '') AS tracking_status, COALESCE(m.tracking_code, '') AS tracking_code, m.tracking_checked_at,
-  m.shipped_at, m.delivered_at, m.pii_erased_at, (SELECT e.value_cents FROM order_edits e WHERE e.order_id = o.id AND e.status = 'applied' ORDER BY e.rowid DESC LIMIT 1) AS edited_value_cents, m.customer_id, COALESCE(m.preorder_note, '') AS preorder_note, (SELECT COALESCE(SUM(b.backorder_qty), 0) FROM order_lines b WHERE b.order_id = o.id) AS backorder_units, COALESCE(m.delivery, '') AS delivery, COALESCE(m.payment_txids, '') AS payment_txids`;
+  m.shipped_at, m.delivered_at, m.pii_erased_at, m.shipping_erased_at, (SELECT e.value_cents FROM order_edits e WHERE e.order_id = o.id AND e.status = 'applied' ORDER BY e.rowid DESC LIMIT 1) AS edited_value_cents, m.customer_id, COALESCE(m.preorder_note, '') AS preorder_note, (SELECT COALESCE(SUM(b.backorder_qty), 0) FROM order_lines b WHERE b.order_id = o.id) AS backorder_units, COALESCE(m.delivery, '') AS delivery, COALESCE(m.payment_txids, '') AS payment_txids`;
 
 export const ORDER_SELECT = `SELECT o.id, o.status, o.currency, o.total_cents, o.subtotal_cents, o.discount_cents, o.discount_title, o.discount_lines, o.free_shipping, o.shipping_rate, o.shipping_quote_cents, o.vat_rate_bps, o.vat_cents, o.vat_mode, COALESCE(o.shipping_kind, 'ship') AS shipping_kind, o.shipping_rate_id, COALESCE(o.tip_cents, 0) AS tip_cents, o.tip_max_pct, o.tender_cents, o.buyer_name, o.buyer_email, o.buyer_country,
   o.buyer_address, o.buyer_city, o.buyer_postal_code, o.buyer_phone, o.buyer_note, o.buyer_pii, o.buyer_email_idx, o.ack_optional, o.invoice_sent_at, o.lang,
@@ -201,7 +201,7 @@ export async function recordInvoice(db: D1Database, orderId: string, invoiceId: 
 export const issuedInvoice = (db: D1Database, invoiceId: string) =>
   db.prepare('SELECT invoice_id, order_id, amount_cents, currency, connection FROM order_invoices WHERE invoice_id = ?').bind(invoiceId).first<IssuedInvoice>();
 
-const OTHER_CONNECTION_NOTE = 'This order\'s invoice was created on a previous BTCPay connection (server or store changed in Settings → Payments). Its payment status can no longer be read here: check it in that BTCPay, then mark the order paid or cancel it.';
+const OTHER_CONNECTION_NOTE = 'This order\'s invoice was created on a previous payment app connection (server or store changed in Settings → Payments). Its payment status can no longer be read here: check it in that payment app, then mark the order paid or cancel it.';
 
 /** BTCPay's amount is a decimal string ("164.50"); it must be exactly what the shop asked for. */
 export function invoiceAmountMatches(rec: Pick<IssuedInvoice, 'amount_cents' | 'currency'>, inv: Pick<Invoice, 'amount' | 'currency'>): boolean {
@@ -225,7 +225,7 @@ export const ISSUE_LABELS: Record<Exclude<Issue, ''>, string> = {
   double: 'Paid twice',
   unknown_invoice: 'Payment on an unknown invoice',
   invalid: 'Invoice became Invalid after payment',
-  old_connection: 'Invoice from a previous BTCPay connection',
+  old_connection: 'Invoice from a previous payment app connection',
 };
 
 /**
@@ -253,12 +253,12 @@ export async function raiseIssue(env: Env, o: OrderView, issue: Exclude<Issue, '
 async function onInvoiceUnpayable(env: Env, o: OrderView, kind: 'expired' | 'invalid', release: ExpiryRelease): Promise<void> {
   const invalid = kind === 'invalid';
   if (!release.release) {
-    if (invalid) await setFlag(env, o, 'needs_attention', 'BTCPay marked the invoice Invalid.', 'Invoice Invalid');
+    if (invalid) await setFlag(env, o, 'needs_attention', 'The payment app marked the invoice Invalid.', 'Invoice Invalid');
     else await setFlag(env, o, 'invoice_expired', '', 'Invoice expired unpaid — send a new invoice or expire the order (restores stock)');
     return;
   }
   if (release.graceMs <= 0) {
-    if (invalid) await setFlag(env, o, 'needs_attention', 'BTCPay marked the invoice Invalid.', 'Invoice Invalid');
+    if (invalid) await setFlag(env, o, 'needs_attention', 'The payment app marked the invoice Invalid.', 'Invoice Invalid');
     else await setFlag(env, o, 'invoice_expired', '', 'Invoice expired unpaid');
     await updateMeta(env.DB, o.id, { stock_release_at: null });
     await closeOrder(env, o, 'expired', false, 'BTCPay');
@@ -266,7 +266,7 @@ async function onInvoiceUnpayable(env: Env, o: OrderView, kind: 'expired' | 'inv
   }
   if (invalid) {
     await setFlag(env, o, 'needs_attention',
-      'BTCPay marked the invoice Invalid. Reserved stock returns after the grace period unless you send a new invoice.',
+      'The payment app marked the invoice Invalid. Reserved stock returns after the grace period unless you send a new invoice.',
       'Invoice Invalid');
   } else {
     await setFlag(env, o, 'invoice_expired', '',
@@ -389,7 +389,7 @@ export async function applyInvoice(env: Env, s: Settings, o: OrderView, inv: Inv
   // A status only counts from the connection that created the invoice: another server cannot confirm it by echoing its id and amount.
   if (fromOtherConnection(env, rec)) {
     if (o.status === 'awaiting_payment') {
-      await setFlag(env, o, 'needs_attention', OTHER_CONNECTION_NOTE, 'Invoice belongs to a previous BTCPay connection');
+      await setFlag(env, o, 'needs_attention', OTHER_CONNECTION_NOTE, 'Invoice belongs to a previous payment app connection');
       await raiseIssue(env, o, 'old_connection', inv.id);
     }
     return (await getOrder(env.DB, o.id))!;
@@ -403,7 +403,7 @@ export async function applyInvoice(env: Env, s: Settings, o: OrderView, inv: Inv
     if (inv.status === 'Settled' || inv.status === 'Processing') {
       const what = `${String(inv.amount).slice(0, 24)} ${String(inv.currency).slice(0, 8)}`;
       await setFlag(env, o, 'needs_attention',
-        `Money arrived on BTCPay invoice ${inv.id.slice(0, 100)} (${what}), which this shop did not create for this order${rec && rec.order_id === o.id ? ' with that amount' : ''}. It does not count as payment: check it in BTCPay.`,
+        `Money arrived on invoice ${inv.id.slice(0, 100)} (${what}), which this shop did not create for this order${rec && rec.order_id === o.id ? ' with that amount' : ''}. It does not count as payment: check it in your payment app.`,
         `Payment on an invoice this shop did not issue: ${inv.id.slice(0, 100)}`);
       await raiseIssue(env, o, 'unknown_invoice', inv.id);
     }
@@ -413,7 +413,7 @@ export async function applyInvoice(env: Env, s: Settings, o: OrderView, inv: Inv
     // An older invoice of this order (replaced by a new one) received money.
     if (inv.status !== 'Settled' && inv.status !== 'Processing') return o;
     if (o.status === 'paid' || o.status === 'shipped') {
-      await setFlag(env, o, 'needs_attention', `Old invoice ${inv.id} was also paid (${inv.status}) — possible double payment, refund in BTCPay.`, `Payment on old invoice ${inv.id}`);
+      await setFlag(env, o, 'needs_attention', `Old invoice ${inv.id} was also paid (${inv.status}) — possible double payment, refund the extra payment.`, `Payment on old invoice ${inv.id}`);
       await raiseIssue(env, o, 'double', inv.id);
       return (await getOrder(env.DB, o.id))!;
     }
@@ -425,7 +425,7 @@ export async function applyInvoice(env: Env, s: Settings, o: OrderView, inv: Inv
 
   if (o.status === 'paid' || o.status === 'shipped') {
     if (inv.status === 'Invalid' && o.invoice_status !== 'Invalid') {
-      await setFlag(env, o, 'needs_attention', 'BTCPay marked the invoice Invalid after it was paid.', 'Invoice became Invalid after payment');
+      await setFlag(env, o, 'needs_attention', 'The payment app marked the invoice Invalid after it was paid.', 'Invoice became Invalid after payment');
       await raiseIssue(env, o, 'invalid', inv.id);
     }
     return (await getOrder(env.DB, o.id))!;
@@ -434,7 +434,7 @@ export async function applyInvoice(env: Env, s: Settings, o: OrderView, inv: Inv
   if (o.status === 'cancelled' || o.status === 'expired') {
     if (inv.status === 'Settled' || inv.status === 'Processing') {
       await setFlag(env, o, 'needs_attention',
-        `Payment received (${inv.status}) after the order was ${o.status} and its stock released. Re-check stock, then ship or refund in BTCPay.`,
+        `Payment received (${inv.status}) after the order was ${o.status} and its stock released. Re-check stock, then ship or refund.`,
         `Late payment on a ${o.status} order`);
       await raiseIssue(env, o, 'late', inv.id);
     }
@@ -488,7 +488,7 @@ export async function markPaid(env: Env, s: Settings, o: OrderView, note = '', a
   await updateMeta(env.DB, o.id, { paid_at: now(), flag: '', flag_note: '', stock_release_at: null });
   // An order a balance covers in full has no invoice: nothing was confirmed by a payment app.
   const covered = !author && !o.btcpay_invoice_id && (o.tender_cents ?? 0) > 0;
-  await addEvent(env.DB, o.id, 'payment', `${author ? `Marked as paid by ${author}` : covered ? 'Paid in full from the balance; no Bitcoin invoice' : 'Payment confirmed by BTCPay'}${note ? ` (${note})` : ''}`, author);
+  await addEvent(env.DB, o.id, 'payment', `${author ? `Marked as paid by ${author}` : covered ? 'Paid in full from the balance; no Bitcoin invoice' : 'Payment confirmed by the payment app'}${note ? ` (${note})` : ''}`, author);
   // Best effort: the order is paid either way. Manual sales have no BTCPay invoice, so there is nothing to ask.
   if (!author && o.btcpay_invoice_id) {
     const txids = await getPaymentTxids(env, o.btcpay_invoice_id).catch((e) => { console.error('payment txids', o.id, e instanceof Error ? e.name : 'Error'); return [] as string[]; });
@@ -517,7 +517,7 @@ export async function refreshFromBtcpay(env: Env, s: Settings, o: OrderView, min
   if (o.invoice_checked_at && now() - o.invoice_checked_at < minAgeMs) return o;
   // Never ask a new server about an invoice the old one created: flag it once instead.
   if (fromOtherConnection(env, await issuedInvoice(env.DB, o.btcpay_invoice_id))) {
-    if (o.flag !== 'needs_attention') await setFlag(env, o, 'needs_attention', OTHER_CONNECTION_NOTE, 'Invoice belongs to a previous BTCPay connection');
+    if (o.flag !== 'needs_attention') await setFlag(env, o, 'needs_attention', OTHER_CONNECTION_NOTE, 'Invoice belongs to a previous payment app connection');
     await raiseIssue(env, o, 'old_connection', o.btcpay_invoice_id);
     await updateMeta(env.DB, o.id, { invoice_checked_at: now() });
     return (await getOrder(env.DB, o.id))!;
@@ -557,7 +557,7 @@ export async function closeOrder(env: Env, o: OrderView, to: 'cancelled' | 'expi
     }
     await env.DB.batch(stmts);
     const revoked = await revokeAccess(env.DB, o.id);
-    await addEvent(env.DB, o.id, 'system', `Paid order cancelled by ${author}${restockPaid ? ' — stock restored' : ''}${revoked ? ' — downloads closed' : ''}. ${o.tender_cents ? 'Part of it was paid from a balance: refund it from the order page.' : 'Refund it in BTCPay.'}`, author);
+    await addEvent(env.DB, o.id, 'system', `Paid order cancelled by ${author}${restockPaid ? ' — stock restored' : ''}${revoked ? ' — downloads closed' : ''}. ${o.tender_cents ? 'Part of it was paid from a balance: refund it from the order page.' : 'Refund it yourself: in BTCPay (Invoice → Issue refund), or from your own wallet if you use OpenTill.'}`, author);
     await emitWebhook(env, 'order.cancelled', o.id);
     return true;
   }
@@ -635,4 +635,35 @@ export async function erasePii(db: D1Database, orderId: string, author: string, 
   await db.batch(stmts);
   await updateMeta(db, orderId, { pii_erased_at: t, payment_txids: '' });
   await addEvent(db, orderId, 'system', `Shipping details and email erased${reason ? ` (${reason})` : ''} by ${author}`, author);
+}
+
+/**
+ * First step for an order that closed unpaid: the address, phone, note, locker id and pickup code go now; the name and
+ * email stay (still sealed) so the shop can write to the buyer, until retention runs erasePii (RETENTION.contactAfterCloseDays).
+ * Does nothing once the order is fully erased or its shipping details are already gone.
+ */
+export async function eraseShippingDetails(db: D1Database, orderId: string, author: string, reason = '', keepDays = 0) {
+  const o = await getOrder(db, orderId);
+  if (!o || o.pii_erased_at || o.shipping_erased_at) return;
+  const t = now();
+  const email = o.buyer_email && o.buyer_email !== ERASED && o.buyer_email !== '[sealed]' ? o.buyer_email : null;
+  const stmts: D1PreparedStatement[] = [];
+  if (o.buyer_pii && email) {
+    const { pii } = await sealOrderPii(o.id, { name: o.buyer_name, email, address: null, city: null, postalCode: null, phone: null, note: null });
+    stmts.push(db.prepare(
+      `UPDATE orders SET buyer_pii = ?1, buyer_address = NULL, buyer_city = NULL, buyer_postal_code = NULL, buyer_phone = NULL,
+         buyer_note = NULL, pickup_code_idx = NULL, updated_at = ?2 WHERE id = ?3`,
+    ).bind(pii, new Date(t).toISOString(), orderId));
+  } else {
+    // Not sealed (an old row) or no email to keep: clear the plain columns the same way.
+    stmts.push(db.prepare(
+      `UPDATE orders SET buyer_address = NULL, buyer_city = NULL, buyer_postal_code = NULL, buyer_phone = NULL,
+         buyer_note = NULL, pickup_code_idx = NULL, updated_at = ?1 WHERE id = ?2`,
+    ).bind(new Date(t).toISOString(), orderId));
+  }
+  stmts.push(db.prepare("UPDATE return_requests SET note = '' WHERE order_id = ?1").bind(orderId));
+  await db.batch(stmts);
+  await updateMeta(db, orderId, { shipping_erased_at: t });
+  const kept = keepDays > 0 ? `; name and email kept ${keepDays} days so you can contact the buyer` : '';
+  await addEvent(db, orderId, 'system', `Shipping details erased${reason ? ` (${reason})` : ''}${kept}, by ${author}`, author);
 }

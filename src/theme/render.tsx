@@ -10,6 +10,7 @@
  */
 import type { Child, FC } from 'hono/jsx';
 import { raw } from 'hono/html';
+import { sanitizeHtml } from './html';
 import type { Customer, Settings } from '../types';
 import type { Product } from '../core/catalog';
 import { productImageUrl } from '../core/catalog';
@@ -485,6 +486,7 @@ const Hero: SectionFC = ({ n, ctx, index }) => {
               {s.label_2 ? <a class="btn btn-outline btn-lg" href={s.link_2 || '/'}>{s.label_2}</a> : null}
             </div>
           ) : null}
+          {s.command ? <div class="t-hero-cmd"><code>{s.command}</code><button type="button" class="t-copy" data-copy-code>{t('Copy')}</button></div> : null}
           {s.note ? <p class="t-hero-note">{s.note}</p> : null}
         </div>
         {media}
@@ -716,16 +718,31 @@ const FeatureGrid: SectionFC = ({ n, ctx }) => {
   const s = n.settings;
   const cards = visible(n.blocks, ctx);
   if (!cards.length) return ctx.editor ? wrap(n, ctx, 't-fgrid', <div class="t-wrap"><div class="card empty"><b>{t('No features')}</b>{t('Add a feature in the editor.')}</div></div>) : null;
+  const tags = s.filters ? [...new Set(cards.map((b) => b.settings.tag).filter(Boolean))] : [];
+  const carousel = s.layout === 'carousel';
   return wrap(n, ctx, `t-fgrid lay-${s.layout} card-${s.card_style}`, (
-    <div class="t-wrap">
+    <div class="t-wrap" data-fgrid>
       {s.heading ? <h2 class="t-fgrid-h">{s.heading}</h2> : null}
       {s.text ? <p class="t-fgrid-text">{s.text}</p> : null}
+      {tags.length ? (
+        <div class="t-fgrid-chips" role="group" aria-label={t('Filter')}>
+          <button type="button" class="t-fchip" aria-pressed="true" data-fgrid-tag="">{t('All')}</button>
+          {tags.map((tag) => <button type="button" class="t-fchip" aria-pressed="false" data-fgrid-tag={tag}>{tag}</button>)}
+        </div>
+      ) : null}
+      {carousel ? (
+        <div class="t-fgrid-nav">
+          <button type="button" class="t-fgrid-arrow" data-fgrid-prev aria-label={t('Previous')}>←</button>
+          <button type="button" class="t-fgrid-arrow" data-fgrid-next aria-label={t('Next')}>→</button>
+        </div>
+      ) : null}
+      <div class="t-fgrid-scroll" tabindex={carousel ? 0 : undefined} role={carousel ? 'group' : undefined} aria-label={carousel ? (s.heading || t('Features')) : undefined}>
       <ul class="t-fgrid-list" data-stagger={ctx.editor ? undefined : ''}>
         {cards.map((b, i) => {
           const o = b.settings;
           const src = o.image ? imgUrl(o.image) : '';
           return (
-            <li class="t-fcard" style={[`--i:${i}`, hiddenStyle(b)].filter(Boolean).join(';')} {...ed(ctx, 'block', b)}>
+            <li class="t-fcard" data-tag={o.tag || undefined} style={[`--i:${i}`, hiddenStyle(b)].filter(Boolean).join(';')} {...ed(ctx, 'block', b)}>
               {src ? <div class="t-fcard-pic"><Img src={src} alt={o.alt || ''} sizes={i < 2 && s.layout === 'bento' ? SIZES.half : SIZES.column} /></div> : null}
               <h3 class="t-fcard-title">{o.title}</h3>
               {o.text ? <p class="t-fcard-text">{o.text}</p> : null}
@@ -734,6 +751,7 @@ const FeatureGrid: SectionFC = ({ n, ctx }) => {
           );
         })}
       </ul>
+      </div>
     </div>
   ));
 };
@@ -866,16 +884,40 @@ const Comparison: SectionFC = ({ n, ctx }) => {
   ));
 };
 
+const HtmlSection: SectionFC = ({ n, ctx }) => {
+  const html = sanitizeHtml(n.settings.code);
+  if (!html) return ctx.editor ? wrap(n, ctx, 't-html', <div class="t-wrap"><div class="card empty"><b>{t('No HTML')}</b>{t('Add the markup in the editor.')}</div></div>) : null;
+  return wrap(n, ctx, 't-html', <div class="t-html-body">{raw(html)}</div>);
+};
+
 const Code: SectionFC = ({ n, ctx }) => {
   const s = n.settings;
+  // Tabs are optional. A tab needs a name and code to show on the shop; the editor also shows one with only a name, so it can be clicked.
+  const tabs = visible(n.blocks, ctx).filter((b) => b.settings.label && (b.settings.code || ctx.editor));
   return wrap(n, ctx, 't-code', (
     <div class="t-wrap">
       {s.heading ? <h2 class="t-heading">{s.heading}</h2> : null}
       {paragraphs(s.text).map((p) => <p class="t-sub">{p}</p>)}
-      <div class="t-code-box">
-        <button type="button" class="t-copy" data-copy-code>{t('Copy')}</button>
-        <pre><code>{s.code}</code></pre>
-      </div>
+      {tabs.length ? (
+        <div class="t-code-tabs" data-code-tabs>
+          <div class="t-code-tablist" role="tablist">
+            {tabs.map((b, i) => (
+              <button type="button" role="tab" class="t-code-tab" id={`ct-t-${b.id}`} aria-controls={`ct-p-${b.id}`} aria-selected={i === 0 ? 'true' : 'false'} tabindex={i === 0 ? 0 : -1} data-code-tab={String(i)} {...ed(ctx, 'block', b)} style={hiddenStyle(b)}>{b.settings.label}</button>
+            ))}
+          </div>
+          {tabs.map((b, i) => (
+            <div class="t-code-box" role="tabpanel" id={`ct-p-${b.id}`} aria-labelledby={`ct-t-${b.id}`} data-code-panel={String(i)} style={hiddenStyle(b)}>
+              <button type="button" class="t-copy" data-copy-code>{t('Copy')}</button>
+              <pre><code>{b.settings.code}</code></pre>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div class="t-code-box">
+          <button type="button" class="t-copy" data-copy-code>{t('Copy')}</button>
+          <pre><code>{s.code}</code></pre>
+        </div>
+      )}
       {s.caption ? <p class="t-code-cap">{s.caption}</p> : null}
     </div>
   ));
@@ -1030,7 +1072,7 @@ const RENDERERS: Record<string, SectionFC> = {
   'announcement-bar': AnnouncementBar, header: Header, footer: Footer,
   'image-banner': ImageBanner, slideshow: Slideshow, video: Video, 'rich-text': RichText, 'featured-products': FeaturedProducts,
   'image-with-text': ImageWithText, 'collection-list': CollectionList, 'blog-posts': BlogPosts, multicolumn: Multicolumn, 'collapsible-content': Collapsible, newsletter: Newsletter, 'contact-form': Contact,
-  hero: Hero, gallery: Gallery, panels: Panels, slogans: Slogans, globe: Globe, showcase: Showcase, 'feature-grid': FeatureGrid, timeline: Timeline, 'logo-list': LogoList, stats: Stats, pricing: Pricing, comparison: Comparison, code: Code,
+  hero: Hero, gallery: Gallery, panels: Panels, slogans: Slogans, globe: Globe, showcase: Showcase, 'feature-grid': FeatureGrid, timeline: Timeline, 'logo-list': LogoList, stats: Stats, pricing: Pricing, comparison: Comparison, code: Code, html: HtmlSection,
 };
 
 /** All sections of one group, in order. Hidden ones render only in the editor (as display:none). */

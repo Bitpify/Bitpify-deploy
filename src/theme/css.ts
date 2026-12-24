@@ -53,6 +53,19 @@ const RATIO: Record<string, string> = { square: '1/1', portrait: '3/4', landscap
 const CO = '[data-page=checkout],[data-page=cart]';
 const THUMB: Record<string, string> = { rounded: '10px', square: '0', circle: '50%' };
 
+/** Light/dark switch (off by default): in the switched mode every other scheme takes the chosen scheme's colors.
+ * True when the switch is on and there is another scheme to switch to (the button is shown only then). */
+export const modeAvailable = (theme: Theme): boolean => !!theme.settings.mode_switch && theme.schemes.some((x) => x.id === theme.settings.alt_scheme) && theme.schemes.length > 1;
+
+function modeCss(theme: Theme): string {
+  if (!modeAvailable(theme)) return '';
+  const s = theme.settings;
+  const alt = theme.schemes.find((x) => x.id === s.alt_scheme)!;
+  const others = theme.schemes.filter((x) => x.id !== alt.id).map((x) => `html[data-mode=alt] .scheme-${x.id}`);
+  const body = schemeCss(alt).replace(`.scheme-${alt.id}{`, `${others.join(',')}{`);
+  return `${body}\n.t-mode{position:fixed;right:20px;bottom:20px;z-index:40;display:grid;place-items:center;width:44px;height:44px;padding:0;border:1px solid var(--border-2);border-radius:50%;background:var(--surface-2);color:var(--text);box-shadow:0 6px 20px rgba(0,0,0,.18);cursor:pointer}\n.t-mode:hover{background:var(--surface-3)}\n.t-mode svg{width:20px;height:20px}\n.t-mode .t-mode-sun{display:none}\nhtml[data-mode=alt] .t-mode .t-mode-sun{display:block}\nhtml[data-mode=alt] .t-mode .t-mode-moon{display:none}`;
+}
+
 /** Cart and checkout styling (theme setting group "Checkout"): only when the merchant turns it on. */
 function checkoutCss(theme: Theme): string {
   const s = theme.settings;
@@ -94,6 +107,7 @@ export function themeCss(theme: Theme): string {
   return [
     heading.faces, body.faces,
     theme.schemes.map(schemeCss).join(''),
+    modeCss(theme),
     `body.shop{${vars}}`,
     `.p-sold{${badge}}`,
     hover, cards,
@@ -389,8 +403,18 @@ html:not(.js) .t-announce-items > :first-child{display:block}
 .t-code .t-wrap{max-width:min(var(--page-width),820px)}
 .t-code-box{position:relative;border:1px solid var(--border);border-radius:var(--container-radius);background:#09090b;color:#e4e4e7}
 .t-code-box pre{margin:0;padding:22px 24px;overflow-x:auto;font:14px/1.7 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.t-hero-cmd{position:relative;display:flex;align-items:center;gap:12px;max-width:100%;margin:18px 0 0;padding:6px 6px 6px 16px;border:1px solid var(--border);border-radius:var(--container-radius);background:#09090b;color:#e4e4e7;text-align:left}
+.t-hero-cmd code{min-width:0;overflow-x:auto;white-space:nowrap;font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.t-hero-cmd .t-copy{position:static;flex:none}
+.l-stacked .t-hero-cmd{margin-left:auto;margin-right:auto;width:fit-content}
 .t-copy{position:absolute;top:10px;right:10px;height:30px;padding:0 12px;border:1px solid #3f3f46;border-radius:8px;background:#18181b;color:#e4e4e7;font:600 12px var(--font);cursor:pointer}
 .t-copy:hover{background:#27272a}
+.t-code-tabs:not(.live) .t-code-tablist{display:none}
+.t-code-tabs:not(.live) .t-code-box{margin-top:12px}
+.t-code-tablist{display:flex;gap:4px;margin:0 0 -1px;padding:0 10px;overflow-x:auto}
+.t-code-tab{height:36px;padding:0 14px;border:1px solid var(--border);border-bottom:0;border-radius:8px 8px 0 0;background:transparent;color:var(--text-3);font:600 13px var(--font);cursor:pointer;white-space:nowrap}
+.t-code-tab[aria-selected=true]{background:#09090b;color:#e4e4e7}
+.t-code-tabs .t-code-box pre{padding-top:50px}
 .t-code-cap{text-align:center;color:var(--text-3);font-size:13px;margin:12px 0 0}
 
 /* Header button */
@@ -567,6 +591,18 @@ html:not(.js) .t-announce-items > :first-child{display:block}
 .t-fcard-text{margin:0;color:var(--text-2);font-size:15.5px;line-height:1.55}
 .t-fcard{transition:opacity .8s cubic-bezier(.16,1,.3,1),transform .9s cubic-bezier(.16,1,.3,1);transition-delay:calc(var(--i) * .08s)}
 .js [data-stagger]:not(.on) .t-fcard{opacity:0;transform:translateY(28px)}
+.t-fgrid-chips{display:none;flex-wrap:wrap;gap:8px;margin:24px 0 0}
+.t-fgrid [data-fgrid].live .t-fgrid-chips{display:flex}
+.t-fchip{height:34px;padding:0 14px;border:1px solid var(--border-2);border-radius:999px;background:transparent;color:var(--text-2);font:600 13px var(--font);cursor:pointer}
+.t-fchip[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+.t-fgrid-nav{display:none;justify-content:flex-end;gap:8px;margin:12px 0 0}
+.t-fgrid [data-fgrid].live .t-fgrid-nav{display:flex}
+.t-fgrid-arrow{width:38px;height:38px;border:1px solid var(--border-2);border-radius:50%;background:var(--surface);color:var(--text);font-size:16px;cursor:pointer}
+.t-fgrid-arrow:hover{background:var(--surface-2)}
+.t-fgrid.lay-carousel .t-fgrid-scroll{overflow-x:auto;scroll-snap-type:x mandatory;padding-bottom:12px;scrollbar-width:thin}
+.t-fgrid.lay-carousel .t-fgrid-list{display:flex;gap:24px;width:max-content;min-width:100%}
+.t-fgrid.lay-carousel .t-fcard{flex:0 0 min(340px,82vw);scroll-snap-align:start}
+.t-fcard[hidden]{display:none}
 @media (max-width:860px){.t-fgrid-list{grid-template-columns:repeat(2,minmax(0,1fr))}.t-fcard,.t-fgrid.lay-two .t-fcard{grid-column:span 1}.t-fgrid.lay-bento .t-fcard:nth-child(-n+2){grid-column:span 2}}
 @media (max-width:560px){.t-fgrid-list{grid-template-columns:1fr}.t-fcard,.t-fgrid.lay-bento .t-fcard:nth-child(-n+2),.t-fgrid.lay-two .t-fcard{grid-column:1/-1}}
 

@@ -22,7 +22,7 @@ import { overpaymentThresholdLabel, paymentPolicy } from '../core/paymentPolicy'
 import { stockLabel } from '../core/stock';
 import { money } from '../lib/util';
 import { OPTIONAL_ACK, PAY_INFO_PATH, PHONE_POLICY, REASSURANCE, STORE_NAME, TAGLINE } from '../core/store';
-import { RETENTION } from '../lib/retention';
+import { LIVE_RETENTION } from '../core/retentionPolicy';
 import { centsToSats, formatBtc, isRateExpired, satsToInput, type BtcRate } from '../lib/btcRate';
 import { centsToInput } from '../lib/util';
 import { PWYW_HARD_MAX, type PwywTerms, type TipSettings } from '../core/pwyw';
@@ -451,7 +451,9 @@ function reassurance() {
   if (REASSURANCE.length) return REASSURANCE;
   const p = paymentPolicy;
   return [
-    { title: t('Private by design'), text: t('Your name and address are encrypted before they are stored, and erased {days} days after delivery.', { days: RETENTION.afterDeliveryDays }) },
+    { title: t('Private by design'), text: LIVE_RETENTION.afterDeliveryDays > 0
+      ? t('Your name and address are encrypted before they are stored, and erased {days} days after delivery.', { days: LIVE_RETENTION.afterDeliveryDays })
+      : t('Your name and address are encrypted before they are stored.') },
     { title: t('Bitcoin invoice'), text: t('Checkout opens an on-chain Bitcoin invoice. If it cannot be opened immediately, we email it and keep the items reserved.'), link: { href: PAY_INFO_PATH, label: t('Pay with Bitcoin') } },
     { title: t('Tracked shipping'), text: t('Once your payment has {confirmations}, we ship your order with tracking where available.', { confirmations: confirmationsText(p.confirmationsBeforeShipment) }) },
   ];
@@ -757,12 +759,16 @@ export const PayInfoPage: FC<{ contact: string }> = ({ contact }) => {
       <h2>{t('1. Send an order request')}</h2>
       <p>{t('Add items to your cart and send your details at checkout. Nothing is charged. Your items are set aside for you while you wait for the invoice.')}</p>
       <h2>{t('2. Pay the invoice we email you')}</h2>
-      <p>{t('We email you an invoice from our own BTCPay Server, with shipping included. The BTC amount on it is fixed for {hours}. Prices on the site show an estimate only.', { hours: hoursText(p.invoiceExpiryHours) })}</p>
-      <p>{t('Pay the exact amount, in one transaction if you can. If you pay too much by {amount} or more, we send the difference back, less the network fee. If you pay too little, we will get in touch about the rest.', { amount: overpaymentThresholdLabel() })}</p>
+      <p>{t('We email you an invoice from our own payment server, with shipping included. The BTC amount on it is fixed for {hours}. Prices on the site show an estimate only.', { hours: hoursText(p.invoiceExpiryHours) })}</p>
+      <p>{t('Pay the exact amount, in one transaction if you can. If you pay too much by {amount} or more, we will get in touch to send the difference back, less the network fee. If you pay too little, we will get in touch about the rest.', { amount: overpaymentThresholdLabel() })}</p>
       <h2>{t('3. We ship')}</h2>
       <p>{t('Once your payment has {confirmations}, your order ships and we email you the tracking number.', { confirmations: confirmationsShort(p.confirmationsBeforeShipment) })}</p>
       <h2>{t('Your details')}</h2>
-      <p>{t('Your name, address and email are encrypted before they\'re stored, and erased 30 days after delivery.')}</p>
+      <p>{LIVE_RETENTION.afterDeliveryDays === 30
+        ? t('Your name, address and email are encrypted before they\'re stored, and erased 30 days after delivery.')
+        : LIVE_RETENTION.afterDeliveryDays > 0
+          ? t('Your name and address are encrypted before they are stored, and erased {days} days after delivery.', { days: LIVE_RETENTION.afterDeliveryDays })
+          : t('Your name and address are encrypted before they are stored.')}</p>
       <p>{tj('Questions? Email {email}.', { email: <a href={`mailto:${contact}`}>{contact}</a> })}</p>
     </section>
   );

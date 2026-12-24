@@ -1,6 +1,6 @@
 {
   "name": "bitpify",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Bitcoin-only store back office on Cloudflare Workers: admin, customer accounts, BTCPay invoices, sealed customer data.",
   "scripts": {
     "dev": "wrangler dev",
@@ -19,20 +19,20 @@
   "author": "Bitpify contributors",
   "license": "AGPL-3.0-only",
   "dependencies": {
-    "@simplewebauthn/server": "^14.1.0",
-    "hono": "^4.13.23",
-    "jose": "^6.3.0"
+    "@simplewebauthn/server": "^14.2.1",
+    "hono": "^5.0.3",
+    "jose": "^6.3.1"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261203.1",
+    "@cloudflare/workers-types": "^5.20261217.1",
     "@types/node": "^22.20.5",
     "ajv": "^8.20.0",
     "ajv-formats": "^3.0.1",
     "axe-core": "^4.14.1",
-    "jsdom": "^31.0.1",
+    "jsdom": "^31.3.0",
     "miniflare": "4.20260730.0",
     "typescript": "^7.0.2",
-    "wrangler": "^4.171.0"
+    "wrangler": "^4.176.0"
   },
   "engines": {
     "node": ">=22.6"
@@ -53,7 +53,7 @@
   "cloudflare": {
     "bindings": {
       "PII_SEAL_PUBLIC_KEY": {
-        "description": "From the key generator: download [key-generator.html](https://github.com/Bitpify/Bitpify/blob/37c5a9e4149f00caa35ffa5a489169b1ffbf9404/docs/key-generator.html) (\"Download raw file\"), open it in your browser and press Generate. This field takes the **public** key."
+        "description": "From the key generator: download [key-generator.html](https://github.com/Bitpify/Bitpify/blob/150f75ea9ed5a1b9b5e96f025a6a5163ad753121/docs/key-generator.html) (\"Download raw file\"), open it in your browser and press Generate. This field takes the **public** key."
       },
       "PII_SEAL_PRIVATE_KEY": {
         "description": "From the key generator: the **private** key of the same pair. Keep a backup; without it stored addresses cannot be read."

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 MrCryptHODL, trading as Bitpify.com, and the Bitpify contributors.
 
 /** @jsxImportSource hono/jsx */
+import { CSP_STOREFRONT } from '../lib/csp';
 import { tipSettings } from '../core/pwyw';
 import { Hono } from 'hono';
 import { planLabel, type Plan } from '../core/subscriptions';
@@ -27,7 +28,7 @@ import { clientIp } from '../lib/util';
 import { escapeHtml } from '../core/markdown';
 import { shopLanguages, t } from '../i18n/index.ts';
 import { alternates, listedInLanguages } from '../i18n/routing.ts';
-import { grantStorefrontPass, hasStorefrontPass, passwordMatches, safeNext, storefrontPassword } from '../lib/storefrontLock';
+import { grantStorefrontPass, hasStorefrontPass, passwordMatches, safeNext, storefrontPassword, upgradeStorefrontPassword } from '../lib/storefrontLock';
 import { PasswordPage } from '../views/password';
 import { abandonedReminder } from '../lib/email';
 import { adoptCheckout, checkoutForRecovery, openCheckoutPii, priceLines, type CheckoutLine } from '../lib/checkouts';
@@ -74,14 +75,19 @@ async function load(c: Context<AppEnv>): Promise<Loaded> {
   return { products, stock: stock.bySlug, backorder: stock.backorder, rate };
 }
 
-const page = (c: Context<AppEnv>, title: string, body: any, opts: { description?: string; image?: string; noindex?: boolean; canonicalQuery?: string; jsonLd?: object[]; ogType?: string; active?: 'home' | 'shop' | 'cart' | 'search'; status?: number; turnstile?: boolean; sections?: boolean } = {}) =>
-  c.html(
+const page = async (c: Context<AppEnv>, title: string, body: any, opts: { description?: string; image?: string; noindex?: boolean; canonicalQuery?: string; jsonLd?: object[]; ogType?: string; active?: 'home' | 'shop' | 'cart' | 'search'; status?: number; turnstile?: boolean; sections?: boolean } = {}) => {
+  const layout = (
     <StoreLayout policies={c.var.policies} title={title} settings={c.var.settings} customer={c.var.customer ?? null} flash={c.var.flash} theme={c.var.theme} editor={c.var.themeEditor}
       description={opts.description} image={opts.image} noindex={opts.noindex ?? false} canonical={`${SHOP_URL}${c.req.path === '/' ? '' : c.req.path}${opts.canonicalQuery ?? ''}`} ogType={opts.ogType} jsonLd={opts.jsonLd} active={opts.active} sections={opts.sections}>
       {body}
-    </StoreLayout>,
-    (opts.status ?? 200) as any,
+    </StoreLayout>
   );
+  // toString() returns a promise when a component in the tree is async, so await the call, not the node.
+  const html = await layout!.toString();
+  // A page without the bot check also refuses HTML written from strings. Turnstile is not known to work under that rule.
+  if (!c.var.themeEditor && !html.includes('turnstile/v0/api.js')) c.header('content-security-policy', CSP_STOREFRONT);
+  return c.html(html, (opts.status ?? 200) as any);
+};
 
 /** The bot-check key for storefront forms; none where the check is skipped (local development). */
 const turnstileKey = (c: Context<AppEnv>) => (skipTurnstile(c.env, c.req.url, c.req.header('host')) ? '' : (c.env.PUBLIC_TURNSTILE_SITE_KEY ?? ''));
@@ -587,10 +593,18 @@ shop.post('/password', async (c) => {
   if ((await claimIpSlot(c.env.DB, `spw:${clientIp(c)}`, PASSWORD_TRIES, Date.now(), PASSWORD_WINDOW)) == null) {
     return passwordPage(c, next, t('Too many tries. Please wait 15 minutes.'), 429);
   }
-  const password = await storefrontPassword(c.env.DB);
+  let stored = await storefrontPassword(c.env.DB);
   const input = typeof body.password === 'string' ? body.password.slice(0, 200) : '';
-  if (!(await passwordMatches(input, password))) return passwordPage(c, next, t('That password isn’t right.'), 401);
-  await grantStorefrontPass(c, password);
+  if (!(await passwordMatches(input, stored, c.env.PASSWORD_PEPPER))) return passwordPage(c, next, t('That password isn’t right.'), 401);
+  // A plain-text password saved before 1.6.0 is hashed now, if the every-minute job has not done it yet.
+  const up = await upgradeStorefrontPassword(c.env.DB, c.env.PASSWORD_PEPPER, stored);
+  // Someone else changed the row in the meantime (the owner saved a new password, or the job hashed it): the cookie
+  // is only for what is stored now, so the typed password must match that too.
+  if (!up.changed && up.value !== stored && !(await passwordMatches(input, up.value, c.env.PASSWORD_PEPPER))) {
+    return passwordPage(c, next, t('That password isn’t right.'), 401);
+  }
+  stored = up.value;
+  await grantStorefrontPass(c, stored);
   return c.redirect(next, 303);
 });
 

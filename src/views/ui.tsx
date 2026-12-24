@@ -9,11 +9,12 @@ import type { Admin, Customer, OrderView, Settings } from '../types';
 import { CSS, SHOP_CSS } from './css';
 import { fulfillmentBadge, paymentBadge } from '../lib/orders';
 import { canOpen } from '../lib/permissions';
+import { visibleNav } from '../lib/adminNav';
 import { FAVICON_URL, FOOTER_NOTE, LOGO_URL, NAV_LINKS, PAY_INFO_PATH, shopLink } from '../core/store';
 import { BITPIFY_FAVICON, BITPIFY_LOGO_DARK_SVG, BITPIFY_MARK_SVG } from './brand';
 import type { Theme } from '../theme/schema';
 import { faviconUrl, GroupSections } from '../theme/render';
-import { fontPreloads, themeCss } from '../theme/css';
+import { fontPreloads, modeAvailable, themeCss } from '../theme/css';
 import { ADMIN_CSS_URL, STORE_CSS_URL } from './assets';
 import { money } from '../lib/util';
 import { centsToSats, formatBtc, getDisplayRate } from '../lib/btcRate';
@@ -152,7 +153,7 @@ const Head: FC<{ title: string }> = ({ title }) => (
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="color-scheme" content="light" />
     <meta name="robots" content="noindex" />
     <title>{title}</title>
     <link rel="stylesheet" href={ADMIN_CSS_URL} />
@@ -161,33 +162,6 @@ const Head: FC<{ title: string }> = ({ title }) => (
 );
 
 // Tiny progressive-enhancement script: clickable rows, mobile nav, confirm prompts, variant rows.
-
-export const navItems = [
-  { href: '/admin', icon: 'home', label: 'Home', key: 'home' },
-  { href: '/admin/orders', icon: 'orders', label: 'Orders', key: 'orders' },
-  { href: '/admin/orders/drafts', icon: 'orders', label: 'Drafts', key: 'drafts', sub: 'orders' },
-  { href: '/admin/orders/abandoned', icon: 'orders', label: 'Abandoned checkouts', key: 'abandoned', sub: 'orders' },
-  { href: '/admin/orders/issues', icon: 'orders', label: 'Payment issues', key: 'issues', sub: 'orders' },
-  { href: '/admin/products', icon: 'bag', label: 'Products', key: 'products' },
-  { href: '/admin/products/reviews', icon: 'bag', label: 'Reviews', key: 'reviews', sub: 'products' },
-  { href: '/admin/collections', icon: 'grid', label: 'Collections', key: 'collections' },
-  { href: '/admin/stock', icon: 'tag', label: 'Inventory', key: 'stock' },
-  { href: '/admin/subscriptions', icon: 'repeat', label: 'Subscriptions', key: 'subscriptions' },
-  { href: '/admin/discounts', icon: 'percent', label: 'Discounts', key: 'discounts' },
-  { href: '/admin/analytics', icon: 'chart', label: 'Analytics', key: 'analytics' },
-  { href: '/admin/customers', icon: 'users', label: 'Customers', key: 'customers' },
-  { href: '/admin/newsletter', icon: 'mail', label: 'Email', key: 'newsletter' },
-];
-
-
-/**
- * Sub-items show only inside their section: Drafts and Abandoned checkouts
- * when Orders (or one of them) is open.
- */
-const navOpen = (n: (typeof navItems)[number], active: string) =>
-  !('sub' in n) || active === n.sub || navItems.some((x) => 'sub' in x && x.sub === n.sub && x.key === active);
-/** Online store's sub-items: shown while one of its pages is open. */
-const STORE_KEYS = new Set(['theme', 'blog', 'pages', 'redirects', 'preferences']);
 
 /** Name of the open-source CMS this admin will ship as. */
 export const PoweredBy: FC = () => (
@@ -203,68 +177,85 @@ export const AdminLayout: FC<{
   counts?: { toFulfill: number };
   children?: Child;
 }> = ({ title, active, admin, settings, flash, counts, children }) => {
-  // Without Online store itself, its sub-items are the only way in: keep them shown.
-  const storeOpen = STORE_KEYS.has(active) || !canOpen(admin, '/admin/theme');
   return (
-  <html lang="en">
-    <Head title={`${title} · ${settings.store_name} admin`} />
-    <body>
-      <div class="adm">
-        <header class="adm-top">
-          <button class="btn btn-plain menu-btn" type="button" aria-label="Menu"><Icon name="menu" /></button>
-          <a href="/admin" class="brand bp-brand" aria-label="Bitpify admin home">{raw(BITPIFY_LOGO_DARK_SVG)}</a>
-          <form class="adm-search" action="/admin/search" method="get">
-            <Icon name="search" />
-            <input type="search" name="q" placeholder="Search orders, customers, products and discounts" aria-label="Search" />
-          </form>
-          <div class="hstack right">
-            <a class="btn btn-plain" href={canOpen(admin, '/admin/theme') ? '/admin/theme/view-store' : '/'} target="_blank" rel="noopener"><Icon name="store" />View store</a>
-            {canOpen(admin, '/admin/settings/general') ? (
-              <a href="/admin/settings/general" class="store-chip" title="Store settings">
-                <span class="store-chip-dot" aria-hidden="true">{settings.store_name.slice(0, 1).toUpperCase()}</span><span>{settings.store_name}</span>
-              </a>
-            ) : (
-              <span class="store-chip">
-                <span class="store-chip-dot" aria-hidden="true">{settings.store_name.slice(0, 1).toUpperCase()}</span><span>{settings.store_name}</span>
-              </span>
-            )}
-            <a href="/admin/settings/staff" class="avatar" title={admin.email}>{(admin.name || admin.email).slice(0, 2).toUpperCase()}</a>
-          </div>
-        </header>
-        <aside class="adm-side">
-          <nav class="nav">
-            {navItems.filter((n) => canOpen(admin, n.href) && navOpen(n, active)).map((n) => (
-              <a href={n.href} class={`${'sub' in n ? 'nav-sub' : ''}${active === n.key ? ' on' : ''}`.trim()}>
-                {'sub' in n ? null : <Icon name={n.icon} />}
-                {n.label}
-                {n.key === 'orders' && counts?.toFulfill ? <span class="count">{counts.toFulfill}</span> : null}
-              </a>
-            ))}
-            {canOpen(admin, '/admin/theme') || canOpen(admin, '/admin/pages') ? <div class="nav-sep">Sales channels</div> : null}
-            {canOpen(admin, '/admin/theme') ? <a href="/admin/theme" class={active === 'theme' ? 'on' : ''}><Icon name="store" />Online store</a> : null}
-            {storeOpen ? <>
-              {canOpen(admin, '/admin/blog') ? <a href="/admin/blog" class={`nav-sub${active === 'blog' ? ' on' : ''}`}>Blog posts</a> : null}
-              {canOpen(admin, '/admin/pages') ? <a href="/admin/pages" class={`nav-sub${active === 'pages' ? ' on' : ''}`}>Pages</a> : null}
-              {canOpen(admin, '/admin/redirects') ? <a href="/admin/redirects" class={`nav-sub${active === 'redirects' ? ' on' : ''}`}>Redirects</a> : null}
-              {canOpen(admin, '/admin/theme/preferences') ? <a href="/admin/theme/preferences" class={`nav-sub${active === 'preferences' ? ' on' : ''}`}>Preferences</a> : null}
-            </> : null}
-          </nav>
-          <nav class="nav" style="margin-top:auto">
-            <a href="/admin/settings" class={active === 'settings' ? 'on' : ''}><Icon name="gear" />Settings</a>
-            <form method="post" action="/admin/logout">
-              <button class="btn btn-plain btn-block" style="justify-content:flex-start;padding:0 10px;height:34px" type="submit"><Icon name="logout" />Log out</button>
+  <>
+    {raw('<!DOCTYPE html>')}
+    <html lang="en">
+      <Head title={`${title} · ${settings.store_name} admin`} />
+      <body>
+        <div class="adm">
+          <header class="adm-top">
+            <div class="adm-bar">
+              <button class="btn btn-plain menu-btn" type="button" aria-label="Menu"><Icon name="menu" /></button>
+              <a href="/admin" class="brand-m" aria-label="Bitpify admin home">{raw(BITPIFY_MARK_SVG)}</a>
+              <div class="right">
+                <a class="btn btn-plain" href={canOpen(admin, '/admin/theme') ? '/admin/theme/view-store' : '/'} target="_blank" rel="noopener"><Icon name="store" /><span class="lbl-wide">View store</span></a>
+                <a href="/admin/settings/staff" class="avatar" title={admin.email}>{(admin.name || admin.email).slice(0, 2).toUpperCase()}</a>
+              </div>
+            </div>
+          </header>
+          <aside class="adm-side">
+            <a href="/admin" class="brand bp-brand" aria-label="Bitpify admin home">{raw(BITPIFY_LOGO_DARK_SVG)}</a>
+            <form class="adm-search" action="/admin/search" method="get" role="search">
+              <Icon name="search" />
+              <input type="search" name="q" placeholder="Search" aria-label="Search orders, customers, products and discounts" />
             </form>
-            <PoweredBy />
-          </nav>
-        </aside>
-        <main class="adm-main">
-          <Toast f={flash ?? null} />
-          {children}
-        </main>
-      </div>
-      <script src="/js/admin.js" defer></script>
-    </body>
-  </html>
+            <nav class="nav" aria-label="Admin">
+              {visibleNav(admin, active, settings).map((n) => (
+                <>
+                  {n.sep ? <div class="nav-sep">{n.sep}</div> : null}
+                  <a href={n.href} class={`${n.sub ? 'nav-sub' : ''}${active === n.key ? ' on' : ''}`.trim()} aria-current={active === n.key ? 'page' : undefined}>
+                    {n.sub ? null : <Icon name={n.icon} />}
+                    {n.label}
+                    {n.key === 'orders' && counts?.toFulfill ? <span class="count">{counts.toFulfill}</span> : null}
+                  </a>
+                </>
+              ))}
+            </nav>
+            <nav class="nav side-foot" aria-label="Account">
+              <a href="/admin/settings" class={active === 'settings' ? 'on' : ''} aria-current={active === 'settings' ? 'page' : undefined}><Icon name="gear" />Settings</a>
+              {canOpen(admin, '/admin/settings/general') ? (
+                <a href="/admin/settings/general" class="store-chip" title="Store details">
+                  <span class="store-chip-dot" aria-hidden="true">{settings.store_name.slice(0, 1).toUpperCase()}</span><span>{settings.store_name}</span>
+                </a>
+              ) : (
+                <span class="store-chip">
+                  <span class="store-chip-dot" aria-hidden="true">{settings.store_name.slice(0, 1).toUpperCase()}</span><span>{settings.store_name}</span>
+                </span>
+              )}
+              <form method="post" action="/admin/logout">
+                <button class="btn btn-plain btn-block" type="submit"><Icon name="logout" />Log out</button>
+              </form>
+              <PoweredBy />
+            </nav>
+          </aside>
+          <main class="adm-main">
+            <Toast f={flash ?? null} />
+            {children}
+          </main>
+        </div>
+        <script src="/js/admin.js" defer></script>
+      </body>
+    </html>
+  </>
+  );
+};
+
+/**
+ * Every settings page sits in this: a list of the sections the person can open on the left (a collapsible list
+ * above the page on phones), the page itself on the right. The index also shows each section with its description.
+ */
+export const SettingsShell: FC<{ items: readonly (readonly [string, string, string])[]; current: string; children?: Child }> = ({ items, current, children }) => {
+  const here = items.find(([k]) => k === current);
+  const links = items.map(([k, t]) => (
+    <li><a href={`/admin/settings/${k}`} class={k === current ? 'on' : undefined} aria-current={k === current ? 'page' : undefined}>{t}</a></li>
+  ));
+  return (
+    <div class="set-shell">
+      <nav class="set-list" aria-label="Settings sections"><ul>{links}</ul></nav>
+      {here ? <details class="set-pick"><summary aria-label={`Settings sections, current: ${here[1]}`}>{here[1]}</summary><ul>{links}</ul></details> : null}
+      <div class="set-content">{children}</div>
+    </div>
   );
 };
 
@@ -280,21 +271,24 @@ export const PageHeader: FC<{ title: Child; back?: string; children?: Child; sub
 );
 
 export const AuthLayout: FC<{ title: string; settings: Settings; children?: Child }> = ({ title, settings, children }) => (
-  <html lang="en">
-    <Head title={`${title} · ${settings.store_name}`} />
-    <body>
-      <div class="auth-wrap">
-        <div class="auth-col">
-        <div class="auth-card">
-          <div class="brand bp-brand" role="img" aria-label="Bitpify">{raw(BITPIFY_LOGO_DARK_SVG)}</div>
-          <p class="auth-store">Admin for <strong>{settings.store_name}</strong></p>
-          {children}
+  <>
+    {raw('<!DOCTYPE html>')}
+    <html lang="en">
+      <Head title={`${title} · ${settings.store_name}`} />
+      <body>
+        <div class="auth-wrap">
+          <div class="auth-col">
+          <div class="auth-logo bp-brand" role="img" aria-label="Bitpify">{raw(BITPIFY_LOGO_DARK_SVG)}</div>
+          <div class="auth-card">
+            <p class="auth-store">Admin for <strong>{settings.store_name}</strong></p>
+            {children}
+          </div>
+          <PoweredBy />
+          </div>
         </div>
-        <PoweredBy />
-        </div>
-      </div>
-    </body>
-  </html>
+      </body>
+    </html>
+  </>
 );
 
 // ── Storefront layout: shop pages and account pages ───────────────────
@@ -403,21 +397,29 @@ export const StoreLayout: FC<{
   const ctx = { theme, settings, customer, active, editor, policies, turnstileKey: '' }; // header and footer have no forms that need it
   const lang = currentLang();
   return (
-    <html lang={lang} class={editor ? 't-editor' : undefined} data-number-locale={lang === 'en' ? undefined : numberLocale(lang)}>
-      <StoreHead title={title === settings.store_name ? title : `${title} · ${settings.store_name}`} theme={theme} description={description} image={image} noindex={noindex} editor={editor} canonical={canonical} ogType={ogType} jsonLd={jsonLd} />
-      <body class={`shop scheme-${theme.settings.page_scheme}`}>
-        <a class="skip" href="#main">{t('Skip to content')}</a>
-        <GroupSections group="header" ctx={ctx} />
-        <main class={sections ? 't-main' : 's-main'} id="main" tabindex={-1}>
-          <Flash f={flash ?? null} />
-          {children}
-        </main>
-        <GroupSections group="footer" ctx={ctx} />
-        {theme.settings.cart_type === 'drawer' && active !== 'cart' ? <CartDrawer scheme={theme.settings.page_scheme} /> : null}
-        {lang === 'en' ? null : <script type="application/json" id="bp-i18n">{raw(JSON.stringify(clientStrings(lang)).replace(/</g, '\\u003c'))}</script>}
-        {turnstile ? <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script> : null}
-      </body>
-    </html>
+    <>
+      {raw('<!DOCTYPE html>')}
+      <html lang={lang} class={editor ? 't-editor' : undefined} data-number-locale={lang === 'en' ? undefined : numberLocale(lang)}>
+        <StoreHead title={title === settings.store_name ? title : `${title} · ${settings.store_name}`} theme={theme} description={description} image={image} noindex={noindex} editor={editor} canonical={canonical} ogType={ogType} jsonLd={jsonLd} />
+        <body class={`shop scheme-${theme.settings.page_scheme}`}>
+          <a class="skip" href="#main">{t('Skip to content')}</a>
+          <GroupSections group="header" ctx={ctx} />
+          <main class={sections ? 't-main' : 's-main'} id="main" tabindex={-1}>
+            <Flash f={flash ?? null} />
+            {children}
+          </main>
+          <GroupSections group="footer" ctx={ctx} />
+          {modeAvailable(theme) && !editor ? (
+            <button type="button" class="t-mode" data-mode-toggle aria-pressed="false" aria-label={t('Switch color mode')}>
+              {raw('<svg class="t-mode-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg><svg class="t-mode-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>')}
+            </button>
+          ) : null}
+          {theme.settings.cart_type === 'drawer' && active !== 'cart' ? <CartDrawer scheme={theme.settings.page_scheme} /> : null}
+          {lang === 'en' ? null : <script type="application/json" id="bp-i18n">{raw(JSON.stringify(clientStrings(lang)).replace(/</g, '\\u003c'))}</script>}
+          {turnstile ? <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script> : null}
+        </body>
+      </html>
+    </>
   );
 };
 

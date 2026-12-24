@@ -32,6 +32,12 @@ export interface Env {
   STORE_SUSPENDED?: string;
   /** Set by whoever deploys the store; reported by /health. Free text such as a release number or commit. */
   CORE_VERSION?: string;
+  /** Managed hosting plan limits (lib/limits.ts, docs/managed-hosting.md). Off unless set. */
+  MEDIA_QUOTA_MB?: string;
+  IMAGE_MAX_MB?: string;
+  IMAGE_UPLOAD_MAX_PX?: string;
+  IMAGE_RESIZE_ON_SERVE?: string;
+  MAX_STAFF?: string;
   /** "1" = no Cloudflare Access in front of /admin (managed hosting): the Bitpify sign-in is the only gate. Ignored while CF_ACCESS_* are set. */
   ADMIN_WITHOUT_ACCESS?: string;
   MAIL_FROM: string;
@@ -46,6 +52,8 @@ export interface Env {
   /** Ukrposhta StatusTracking bearer (lib/carriers.ts). */
   UKRPOSHTA_BEARER?: string;
   NTFY_TOPIC_URL?: string;
+  /** Who gets order alerts by email: addresses, or "off". Empty = every owner account (core/notify.ts). */
+  ALERT_EMAIL?: string;
   NTFY_TOKEN?: string;
   TELEGRAM_BOT_TOKEN?: string;
   TELEGRAM_CHAT_ID?: string;
@@ -193,6 +201,8 @@ export interface OrderMeta {
   shipped_at: number | null;
   delivered_at: number | null;
   pii_erased_at: number | null;
+  /** Shipping details erased, name and email kept for a while (orders that closed unpaid). */
+  shipping_erased_at?: number | null;
   /** What the order is worth after its paid items were changed (lib/orderEdits.ts); null: never changed. */
   edited_value_cents?: number | null;
   customer_id: string | null;
@@ -304,6 +314,12 @@ export interface Settings {
   review_request_days: number;
   /** Expire never-invoiced order requests after N hours (0 = off). */
   reserved_expiry_hours: number;
+  /** Retention in days (core/retentionPolicy.ts). 0 on delivered/shipped = keep until erased by hand; 0 on closed contact = erase with the shipping details. */
+  retain_delivered_days: number;
+  retain_shipped_days: number;
+  retain_closed_contact_days: number;
+  retain_expired_invoice_days: number;
+  retain_log_days: number;
   /** 1 = every staff member must have a passkey or authenticator app before using the admin. */
   require_staff_2fa: number;
   announcement: string;
@@ -388,4 +404,12 @@ export interface Settings {
   payment_app: string;
   /** JSON of the owner's reworded order emails (core/emailTemplates.ts); empty = the built-in wording. */
   email_templates: string;
+  /** Logo in the top bar of every email (/site/…, /media/… or https); empty = the shop's name (core/emailLook.ts). */
+  email_logo: string;
+  /** 'light' (default) or 'dark' frame for every email. */
+  email_style: string;
+  /** 1 shows the "Set up your store" cards on the admin home (lib/setupCards.ts). Off by default; a host turns it on. */
+  setup_cards: number;
+  /** What the shop sells, a comma list of physical, digital, subscriptions. Empty = physical. Orders the setup cards. */
+  sells: string;
 }

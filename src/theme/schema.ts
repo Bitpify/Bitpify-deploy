@@ -24,7 +24,7 @@ import { FONT_LIBRARY, SYSTEM_FONT } from './fonts.ts';
 export type Opt = { value: string; label: string };
 export type Setting =
   | { id: string; type: 'text'; label: string; default?: string; max?: number; placeholder?: string; info?: string }
-  | { id: string; type: 'textarea'; label: string; default?: string; max?: number; info?: string }
+  | { id: string; type: 'textarea'; label: string; default?: string; max?: number; info?: string; /** Only the store owner may change it (the editor disables it for staff). */ ownerOnly?: boolean }
   | { id: string; type: 'url'; label: string; default?: string; info?: string }
   | { id: string; type: 'image'; label: string; info?: string }
   | { id: string; type: 'checkbox'; label: string; default: boolean; info?: string }
@@ -124,6 +124,8 @@ export const THEME_SETTINGS: { id: string; name: string; settings: Setting[] }[]
   ] },
   { id: 'colors', name: 'Colors', settings: [
     { id: 'page_scheme', type: 'color_scheme', label: 'Page color scheme', default: 'scheme-1' },
+    { id: 'mode_switch', type: 'checkbox', label: 'Show a light/dark switch', default: false, info: 'A round button at the bottom right. Pressing it swaps the sections to the color scheme chosen below, and back (a separately styled cart and checkout keeps its own colors). Sections already on that scheme do not change, so pick one that differs from your page scheme. The visitor\'s choice is remembered in their browser. Off by default.' },
+    { id: 'alt_scheme', type: 'color_scheme', label: 'Color scheme of the switched mode', default: 'scheme-1' },
   ] },
   { id: 'typography', name: 'Typography', settings: [
     { id: 'h_headings', type: 'header', label: 'Headings' },
@@ -396,6 +398,7 @@ export const SECTIONS: Record<string, SectionSchema> = {
       { id: 'link_1', type: 'url', label: 'First button link', default: '/' },
       { id: 'label_2', type: 'text', label: 'Second button label', default: '', max: 40 },
       { id: 'link_2', type: 'url', label: 'Second button link', default: '' },
+      { id: 'command', type: 'text', label: 'Command with a Copy button', default: '', max: 160, info: 'One line of code, such as an install command, shown under the buttons with a Copy button. Leave empty to hide it.' },
       { id: 'note', type: 'text', label: 'Small print under the buttons', default: '', max: 120 },
       { id: 'image', type: 'image', label: 'Screenshot or image' },
       { id: 'image_alt', type: 'text', label: 'Image description (alt text)', max: 140 },
@@ -463,7 +466,7 @@ export const SECTIONS: Record<string, SectionSchema> = {
       { id: 'heading', type: 'text', label: 'Heading', default: 'Sell anywhere, settle directly', max: 140 },
       { id: 'text', type: 'textarea', label: 'Text', default: '', max: 600 },
       { id: 'label_store', type: 'text', label: 'Store label', default: 'Your store', max: 30, info: 'The first stop on the drawn route.' },
-      { id: 'label_server', type: 'text', label: 'Payment server label', default: 'Your BTCPay Server', max: 30, info: 'Drawn apart from the store, so it is clear who runs what.' },
+      { id: 'label_server', type: 'text', label: 'Payment server label', default: 'Your payment server', max: 30, info: 'Drawn apart from the store, so it is clear who runs what.' },
       { id: 'label_wallet', type: 'text', label: 'Wallet label', default: 'Your wallet', max: 30 },
       { id: 'status_title', type: 'text', label: 'Status card title', default: '', max: 40, info: 'A small card over the picture, e.g. "Payment received". Leave empty for no card. It illustrates a product state; do not use it for live figures.' },
       { id: 'status_text', type: 'text', label: 'Status card text', default: '', max: 60 },
@@ -501,11 +504,12 @@ export const SECTIONS: Record<string, SectionSchema> = {
     ] }],
   },
   'feature-grid': {
-    type: 'feature-grid', name: 'Feature grid', groups: ['home', 'page'], maxBlocks: 9,
+    type: 'feature-grid', name: 'Feature grid', groups: ['home', 'page'], maxBlocks: 12,
     settings: [
       { id: 'heading', type: 'text', label: 'Heading', default: 'Always included', max: 120 },
       { id: 'text', type: 'textarea', label: 'Text', default: '', max: 300 },
-      { id: 'layout', type: 'select', label: 'Layout', options: opts(['bento', 'Two large, then three across'], ['three', 'Three across'], ['two', 'Two across']), default: 'bento' },
+      { id: 'layout', type: 'select', label: 'Layout', options: opts(['bento', 'Two large, then three across'], ['three', 'Three across'], ['two', 'Two across'], ['carousel', 'One scrolling row']), default: 'bento' },
+      { id: 'filters', type: 'checkbox', label: 'Show filter buttons', default: false, info: 'One button per Tag used by the features below, plus All. Pressing one shows only the features with that tag. Works best with Three across, Two across or the scrolling row (in the first layout the large cards keep their positions). Needs script; without it every feature is shown.' },
       { id: 'card_style', type: 'select', label: 'Picture background', options: opts(['light', 'Light panel'], ['surface', 'Color scheme']), default: 'light', info: 'A light panel makes screenshots and drawings stand out on a dark page.' },
       scheme('scheme-1'),
     ],
@@ -514,6 +518,7 @@ export const SECTIONS: Record<string, SectionSchema> = {
       { id: 'alt', type: 'text', label: 'Picture description (alt text)', default: '', max: 160 },
       { id: 'title', type: 'text', label: 'Title', default: 'Feature', max: 80 },
       { id: 'text', type: 'textarea', label: 'Text', default: '', max: 240 },
+      { id: 'tag', type: 'text', label: 'Tag', default: '', max: 30, info: 'Used by the filter buttons. Features with the same tag (written the same way) go together.' },
       { id: 'link_label', type: 'text', label: 'Link label', default: '', max: 40 },
       { id: 'link', type: 'url', label: 'Link', default: '' },
     ] }],
@@ -599,13 +604,24 @@ export const SECTIONS: Record<string, SectionSchema> = {
     ] }],
   },
   code: {
-    type: 'code', name: 'Code block', groups: ['home', 'page'],
+    type: 'code', name: 'Code block', groups: ['home', 'page'], maxBlocks: 6,
     settings: [
       { id: 'heading', type: 'text', label: 'Heading', default: 'Try it', max: 120 },
       { id: 'text', type: 'textarea', label: 'Text', default: '', max: 400 },
       { id: 'code', type: 'textarea', label: 'Code', default: 'npm install', max: 2000, info: 'Shown as written, with a Copy button.' },
       { id: 'caption', type: 'text', label: 'Caption under the code', default: '', max: 160 },
       scheme('scheme-2'),
+    ],
+    blocks: [{ type: 'tab', name: 'Tab', settings: [
+      { id: 'label', type: 'text', label: 'Tab name', default: 'Tab', max: 30 },
+      { id: 'code', type: 'textarea', label: 'Code', default: '', max: 2000, info: 'Add tabs to show several versions of the code (for example one per language). A tab needs a name and code to appear. With no tabs that appear, the Code field above is shown.' },
+    ] }],
+  },
+  html: {
+    type: 'html', name: 'Custom HTML', groups: ['home', 'page'], maxBlocks: 0,
+    settings: [
+      { id: 'code', type: 'textarea', label: 'HTML', default: '', max: 30000, ownerOnly: true, info: 'For a hand-built section. Only the owner can change it. Only known tags are kept: no scripts, forms, iframes or event handlers, images only from paths on this site, and only a few style properties. Style it with the Custom CSS setting; the section has no container of its own. Not in the default theme.' },
+      scheme('scheme-1'),
     ],
   },
   'product-recommendations': {
