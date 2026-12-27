@@ -9,7 +9,7 @@ import { countryName } from '../../core/countries';
 import { analyticsReport, RANGES, type RangeId, type Report } from '../../lib/analytics';
 import { money } from '../../lib/util';
 import { Amount, amountText, PageHeader } from '../../views/ui';
-import { getDisplayRate } from '../../lib/btcRate';
+import { btcScale, centsToSats, getDisplayRate } from '../../lib/btcRate';
 import type { Child } from 'hono/jsx';
 import { render } from './common';
 
@@ -56,7 +56,7 @@ function buckets(rep: Report, pick: (d: Report['daily'][number]) => number, fmt:
 }
 
 /** A single-series bar chart: thin bars, rounded data ends, recessive grid, hover tooltip. */
-const BarChart = ({ title, points, fmt, id }: { title: string; points: Point[]; fmt: (n: number) => string; id: string }) => {
+export const BarChart = ({ title, points, fmt, id }: { title: string; points: Point[]; fmt: (n: number) => string; id: string }) => {
   const W = 720, H = 200, padL = 52, padB = 26, padT = 10;
   const max = Math.max(...points.map((p) => p.value), 0);
   const step = (() => { if (!max) return 1; const raw = max / 3; const m = 10 ** Math.floor(Math.log10(raw)); return [1, 2, 2.5, 5, 10].map((x) => x * m).find((x) => x >= raw)!; })();
@@ -98,7 +98,7 @@ const BarChart = ({ title, points, fmt, id }: { title: string; points: Point[]; 
 
 
 /** Ranked list with a share bar (the table is the view; the bar is a reading aid). */
-const Ranked = ({ title, rows, unit, empty, labelOf }: { title: string; rows: { label: string; value: number; extra?: number }[]; unit: string; empty: string; labelOf?: (s: string) => string }) => {
+export const Ranked = ({ title, rows, unit, empty, labelOf, fmt = num }: { title: string; rows: { label: string; value: number; extra?: number }[]; unit: string; empty: string; labelOf?: (s: string) => string; fmt?: (n: number) => string }) => {
   const max = Math.max(1, ...rows.map((x) => x.value));
   return (
     <div class="card card-flush">
@@ -108,7 +108,7 @@ const Ranked = ({ title, rows, unit, empty, labelOf }: { title: string; rows: { 
           <tbody>{rows.map((x) => (
             <tr>
               <td><div class="share" style={`width:${Math.max(2, (x.value / max) * 100).toFixed(1)}%`} aria-hidden="true"></div><span class="share-label">{labelOf ? labelOf(x.label) : x.label}</span></td>
-              <td class="num">{num(x.value)}</td>
+              <td class="num">{fmt(x.value)}</td>
             </tr>
           ))}</tbody>
         </table>
@@ -122,6 +122,10 @@ r.get('/', async (c) => {
   const rep = await analyticsReport(c.env.DB, range);
   const t = rep.totals;
   const f0 = rep.funnel[0].value || 0;
+  const salesPoints = buckets(rep, (d) => d.sales, amountText);
+  const rate = getDisplayRate();
+  const scale = rate ? btcScale(centsToSats(Math.max(0, ...salesPoints.map((p) => p.value)), rate.perBtc)) : null;
+  const salesTick = (n: number) => (rate && scale ? scale(centsToSats(n, rate.perBtc)) : n >= 100_000 ? `${Math.round(n / 100_000)}k` : money(n).replace(/\.00$/, ''));
   const DEVICE: Record<string, string> = { desktop: 'Desktop', mobile: 'Mobile', tablet: 'Tablet', '': 'Unknown' };
   return render(c, 'Analytics', 'analytics', (
     <div class="page">
@@ -129,18 +133,19 @@ r.get('/', async (c) => {
         <nav class="tabs" aria-label="Date range">
           {RANGES.map((x) => <a href={`/admin/analytics?range=${x.id}`} class={x.id === range ? 'on' : ''} aria-current={x.id === range ? 'page' : undefined}>{x.label}</a>)}
         </nav>
+        <a class="btn" href={`/admin/analytics/reports?range=${range}`}>Reports</a>
       </PageHeader>
       <div class="kpis">
         <Tile label="Visitors" value={num(t.visitors)} delta={rep.changes.visitors} hint="Unique visitors per day, added up" />
         <Tile label="Page views" value={num(t.views)} delta={rep.changes.views} />
         <Tile label="Order requests" value={num(t.orders)} delta={rep.changes.orders} />
-        <Tile label="Conversion rate" value={pct(t.conversion)} delta={rep.changes.conversion} hint="Order requests per visitor" />
-        <Tile label="Sales" value={<Amount cents={t.sales} />} delta={rep.changes.sales} hint="Paid orders, by payment date, shipping included" />
-        <Tile label="Average order value" value={<Amount cents={t.aov} />} delta={rep.changes.aov} />
+        <Tile label="Conversion rate" value={pct(t.conversion)} delta={rep.changes.conversion} hint="Order requests per visitor, without counter sales" />
+        <Tile label="Sales" value={<Amount cents={t.sales} short />} delta={rep.changes.sales} hint="Paid orders, by payment date, shipping included" />
+        <Tile label="Average order value" value={<Amount cents={t.aov} short />} delta={rep.changes.aov} />
       </div>
       <div class="charts">
         <BarChart id="c-visitors" title="Visitors" points={buckets(rep, (d) => d.visitors, num)} fmt={(n) => num(Math.round(n))} />
-        <BarChart id="c-sales" title="Sales" points={buckets(rep, (d) => d.sales, amountText)} fmt={(n) => (getDisplayRate() ? amountText(Math.round(n)) : n >= 100_000 ? `${Math.round(n / 100_000)}k` : money(n).replace(/\.00$/, ''))} />
+        <BarChart id="c-sales" title="Sales" points={salesPoints} fmt={salesTick} />
       </div>
       <div class="cols-2">
         <div class="card">

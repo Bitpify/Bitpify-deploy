@@ -17,7 +17,7 @@ import { faviconUrl, GroupSections } from '../theme/render';
 import { fontPreloads, modeAvailable, themeCss } from '../theme/css';
 import { ADMIN_CSS_URL, STORE_CSS_URL } from './assets';
 import { money } from '../lib/util';
-import { centsToSats, formatBtc, getDisplayRate } from '../lib/btcRate';
+import { centsToSats, formatBtc, formatBtcShort, getDisplayRate } from '../lib/btcRate';
 
 // ── Icons (24px stroke) ──────────────────────────────────────────────────
 const P: Record<string, string> = {
@@ -73,14 +73,16 @@ export const amountText = (cents: number) => {
   return r ? formatBtc(centsToSats(cents, r.perBtc)) : money(cents);
 };
 
-export const Amount: FC<{ cents: number; sats?: number | null; prefix?: string; suffix?: string }> = ({ cents, sats, prefix = '', suffix = '' }) => {
+/** `short` shows BTC with at most 4 decimals; the exact amount is then in the hover text. */
+export const Amount: FC<{ cents: number; sats?: number | null; prefix?: string; suffix?: string; short?: boolean }> = ({ cents, sats, prefix = '', suffix = '', short = false }) => {
   const r = getDisplayRate();
   const s = sats ?? (r ? centsToSats(cents, r.perBtc) : null);
   if (s === null) return <>{prefix}{money(cents)}{suffix}</>;
   const sub = sats != null ? (r ? `≈ ${money(cents)}` : '') : money(cents);
+  const note = sats != null ? 'Priced in BTC' : r ? `At today's rate: 1 BTC = ${money(Math.round(r.perBtc * 100))}` : undefined;
   return (
-    <span class="amt" title={sats != null ? 'Priced in BTC' : r ? `At today's rate: 1 BTC = ${money(Math.round(r.perBtc * 100))}` : undefined}>
-      <span class="amt-btc">{prefix}{formatBtc(s)}{suffix}</span>
+    <span class="amt" title={short ? [formatBtc(s), note].filter(Boolean).join(' · ') : note}>
+      <span class="amt-btc">{prefix}{short ? formatBtcShort(s) : formatBtc(s)}{suffix}</span>
       {sub ? <span class="amt-fiat">{prefix}{sub}</span> : null}
     </span>
   );
@@ -94,7 +96,7 @@ export const PayBadge: FC<{ o: Pick<OrderView, 'status' | 'flag'> & Partial<Pick
   const [l, c] = paymentBadge(o);
   return <span class={`badge ${c}`}>{t(l)}</span>;
 };
-export const FulBadge: FC<{ o: Pick<OrderView, 'status' | 'delivered_at'> & { parcels?: number; shipping_kind?: string | null } }> = ({ o }) => {
+export const FulBadge: FC<{ o: Pick<OrderView, 'status' | 'delivered_at'> & { parcels?: number; shipping_kind?: string | null; channel?: string | null } }> = ({ o }) => {
   const b = fulfillmentBadge(o);
   return b ? <span class={`badge ${b[1]}`}>{t(b[0])}</span> : null;
 };
@@ -434,18 +436,21 @@ export const Pager: FC<{ page: number; hasNext: boolean; base: string }> = ({ pa
   );
 };
 
-export const AddressBlock: FC<{ a: { name: string; phone?: string | null; country: string; city?: string | null; address?: string | null; postal_code?: string | null } }> = ({ a }) => (
+export const AddressBlock: FC<{ a: { name: string; phone?: string | null; country: string; city?: string | null; address?: string | null; postal_code?: string | null; company?: string | null; vat_id?: string | null } }> = ({ a }) => (
   <div style="line-height:1.6">
+    {a.company ? <div>{a.company}</div> : null}
     <div>{a.name}</div>
     {a.address ? <div>{a.address}</div> : null}
     {a.city || a.postal_code ? <div>{[a.postal_code, a.city].filter(Boolean).join(' ')}</div> : null}
     <div>{a.country}</div>
     {a.phone ? <div class="muted">{a.phone}</div> : null}
+    {a.vat_id ? <div class="muted">{t('VAT number: {number}', { number: a.vat_id })}</div> : null}
   </div>
 );
 
 export const orderAddress = (o: OrderView) => ({
   name: o.buyer_name, phone: o.buyer_phone, country: o.buyer_country, city: o.buyer_city, address: o.buyer_address, postal_code: o.buyer_postal_code,
+  company: o.buyer_company, vat_id: o.buyer_vat_id,
 });
 
 /**
