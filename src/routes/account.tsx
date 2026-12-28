@@ -21,7 +21,8 @@ import { addEvent, orderLink, orderToken, checkOrderToken, erasePii, getLines, g
 import { changeView, owedCents, refreshChange } from '../lib/orderEdits';
 import { listRefunds, refundedCents } from '../lib/refunds';
 import { maybeRefreshTracking } from '../lib/tracking';
-import { fmtDate, isEmail, money, now, publicUrl, str } from '../lib/util';
+import { inMoney, moneyOfLines } from '../core/market.ts';
+import { fmtDate, isEmail, money, moneyOn, now, publicUrl, str } from '../lib/util';
 import { addInterval } from '../core/subscriptions';
 import { AddressBlock, FulBadge, PayBadge } from '../views/ui';
 import { renderAccountPage } from '../views/shell';
@@ -621,7 +622,7 @@ acc.get('/account', requireCustomer, async (c) => {
                   <td class="nowrap">{fmtDate(o.created_ms, false)}</td>
                   <td><PayBadge o={o} /></td>
                   <td>{(o.status === 'paid' || o.status === 'shipped') ? <FulBadge o={o} /> : <span class="subtle">—</span>}</td>
-                  <td class="num">{money(invoiceTotal(o))}</td>
+                  <td class="num">{moneyOn(o, invoiceTotal(o))}</td>
                 </tr>
               ))}
             </tbody>
@@ -649,7 +650,9 @@ acc.get('/account/orders/:id', requireCustomer, async (c) => {
   o = (await getOrder(c.env.DB, o.id))!;
   o = await maybeRefreshTracking(c.env, o);
   const again = await buyAgainLines(c.env.DB, o.id);
-  return page(c, t('Order {id}', { id: o.id }), (
+  // In the currency the order was placed in (core/market.ts).
+  const lines = await getLines(c.env.DB, o.id);
+  return inMoney(moneyOfLines(o, lines), async () => page(c, t('Order {id}', { id: o!.id }), (
     <AccountShell active="orders" c={c}>
       <a href={ownsOrder(o, cu) ? '/account' : '/account/company'} class="muted">{t('← All orders')}</a>
       {again.add.length ? (
@@ -658,10 +661,10 @@ acc.get('/account/orders/:id', requireCustomer, async (c) => {
           {again.skipped ? <span class="muted" style="margin-left:10px">{again.skipped === 1 ? t('1 item is no longer available and will be left out.') : t('{n} items are no longer available and will be left out.', { n: again.skipped })}</span> : null}
         </div>
       ) : null}
-      <div style="margin-top:10px"><OrderStatusView o={o} lines={await linesIn(c.env.DB, await getLines(c.env.DB, o.id), contentLang(), !contentShowsMachine())} s={c.var.settings} parcels={await listShipments(c.env.DB, o.id)} digital={await digitalBlock(c.env, o.id, 'owner')} reviewLinks={await orderReviewLinks(c, o)} pickup={await pickupFor(c.env.DB, o)} exchange={await exchangeLinks(c.env.DB, o.id)} change={extra.change} owed={owedCents(o, refundedCents(await listRefunds(c.env.DB, o.id)))} payRest={extra.payRest} full /></div>
+      <div style="margin-top:10px"><OrderStatusView o={o} lines={await linesIn(c.env.DB, lines, contentLang(), !contentShowsMachine())} s={c.var.settings} parcels={await listShipments(c.env.DB, o.id)} digital={await digitalBlock(c.env, o.id, 'owner')} reviewLinks={await orderReviewLinks(c, o)} pickup={await pickupFor(c.env.DB, o)} exchange={await exchangeLinks(c.env.DB, o.id)} change={extra.change} owed={owedCents(o, refundedCents(await listRefunds(c.env.DB, o.id)))} payRest={extra.payRest} full /></div>
       {o.status === 'shipped' && o.delivery !== 'digital' && (o.shipping_kind !== 'pickup' || o.delivered_at) ? await ReturnRequest(c, o.id, creditOn(c.var.settings) || !!o.tender_cents) : null}
     </AccountShell>
-  ), { heading: t('My account') });
+  ), { heading: t('My account') }));
 });
 
 // ── Return requests (Shopify customer accounts: "Request return" on the order) ──
@@ -740,9 +743,11 @@ acc.get('/account/order/:id', async (c) => {
   // Origin, which 'no-referrer' takes away.
   c.header('referrer-policy', 'same-origin');
   const cu = c.var.customer;
-  return page(c, t('Order {id}', { id: o.id }), (
+  // In the currency the order was placed in (core/market.ts).
+  const lines = await getLines(c.env.DB, o.id);
+  return inMoney(moneyOfLines(o, lines), async () => page(c, t('Order {id}', { id: o!.id }), (
     <div class="page">
-      <OrderStatusView o={o} lines={await linesIn(c.env.DB, await getLines(c.env.DB, o.id), contentLang(), !contentShowsMachine())} s={c.var.settings} parcels={await listShipments(c.env.DB, o.id)} digital={await digitalBlock(c.env, o.id, 'guest')} reviewLinks={await orderReviewLinks(c, o)} pickup={await pickupFor(c.env.DB, o)} exchange={await exchangeLinks(c.env.DB, o.id)} change={extra.change} owed={owedCents(o, refundedCents(await listRefunds(c.env.DB, o.id)))} payRest={extra.payRest} />
+      <OrderStatusView o={o} lines={await linesIn(c.env.DB, lines, contentLang(), !contentShowsMachine())} s={c.var.settings} parcels={await listShipments(c.env.DB, o.id)} digital={await digitalBlock(c.env, o.id, 'guest')} reviewLinks={await orderReviewLinks(c, o)} pickup={await pickupFor(c.env.DB, o)} exchange={await exchangeLinks(c.env.DB, o.id)} change={extra.change} owed={owedCents(o, refundedCents(await listRefunds(c.env.DB, o.id)))} payRest={extra.payRest} />
       {!cu && !o.pii_erased_at ? (
         <div class="card" style="margin-top:16px">
           <div class="spread">
@@ -752,7 +757,7 @@ acc.get('/account/order/:id', async (c) => {
         </div>
       ) : null}
     </div>
-  ), { heading: t('Order status'), intro: t('Bookmark this page — it updates as your order moves.') });
+  ), { heading: t('Order status'), intro: t('Bookmark this page — it updates as your order moves.') }));
 });
 
 /** The rest of a pre-order paid with a deposit (lib/balances.ts): straight to the payment page. The link's token says whose order it is. */
@@ -1195,7 +1200,7 @@ acc.post('/account/data', requireCustomer, async (c) => {
       next_renewal: x.next_at ? new Date(x.next_at).toISOString() : null, orders_made: x.cycles + 1, deliver_to: await openSubPii(x),
     }))),
     orders: await Promise.all(orders.map(async (o) => ({
-      id: o.id, placed: o.created_at, status: o.status, currency: o.currency, ...(o.tender_cents ? { paid_from_balance_cents: o.tender_cents } : {}), ...(o.deposit_cents != null ? { deposit_cents: o.deposit_cents, still_to_pay_cents: balanceCents(o) } : {}), ...(o.terms_days != null ? { payment_terms_days: o.terms_days, payment_due: o.balance_due_at ? new Date(o.balance_due_at).toISOString() : null, still_to_pay_cents: balanceCents(o) } : {}), ...(o.po_number ? { reference: o.po_number } : {}), total_cents: o.total_cents, subtotal_cents: o.subtotal_cents, discount_cents: o.discount_cents, discounts: orderDiscounts(o), tip_cents: o.tip_cents, ...(o.vat_relief_cents ? { vat_taken_off_cents: o.vat_relief_cents } : {}),
+      id: o.id, placed: o.created_at, status: o.status, currency: o.currency, ...(o.tender_cents ? { paid_from_balance_cents: o.tender_cents } : {}), ...(o.deposit_cents != null ? { deposit_cents: o.deposit_cents, still_to_pay_cents: balanceCents(o) } : {}), ...(o.terms_days != null ? { payment_terms_days: o.terms_days, payment_due: o.balance_due_at ? new Date(o.balance_due_at).toISOString() : null, still_to_pay_cents: balanceCents(o) } : {}), ...(o.po_number ? { reference: o.po_number } : {}), total_cents: o.total_cents, subtotal_cents: o.subtotal_cents, discount_cents: o.discount_cents, discounts: orderDiscounts(o), tip_cents: o.tip_cents, ...(o.duty_cents ? { import_duties_cents: o.duty_cents } : {}), ...(o.vat_relief_cents ? { vat_taken_off_cents: o.vat_relief_cents } : {}),
       shipping_to: o.pii_erased_at ? null : { name: o.buyer_name, address: o.buyer_address, city: o.buyer_city, postal_code: o.buyer_postal_code, country: o.buyer_country, phone: o.buyer_phone },
       ...(o.buyer_company || o.buyer_vat_id ? { company: o.buyer_company, vat_number: o.buyer_vat_id } : {}),
       note: o.pii_erased_at ? null : o.buyer_note,

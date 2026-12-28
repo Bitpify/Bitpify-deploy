@@ -18,6 +18,9 @@ import { outsideCatalog } from '../core/catalogView';
 import { membershipOf } from './companies';
 import type { Env, OrderView, Settings } from '../types';
 import { getProducts, resolveKey, splitKey } from '../core/catalog';
+import { dutyTermsFor } from '../core/duties';
+import { currentMarket } from '../core/market.ts';
+import { inCountry } from './markets';
 import { addonText, resolveLine, type LineAddons } from '../core/addons';
 import { loadZones, quoteShipping } from '../core/shipping';
 import { taxMode } from '../core/vat';
@@ -258,7 +261,8 @@ export async function runSubscriptions(env: Env, s: Settings, t = now()): Promis
     if (claim.meta.changes !== 1) continue;
     if (sub.skip_next) { out.skipped++; continue; }
     try {
-      const r = await renew(env, s, sub, t);
+      // At the prices of the country it is delivered to, as when it was started (lib/markets.ts).
+      const r = await inCountry(env.DB, sub.country, () => renew(env, s, sub, t));
       if (r === 'renewed') out.renewed++;
       else out.paused++;
     } catch (e) {
@@ -314,6 +318,8 @@ async function renew(env: Env, s: Settings, sub: Subscription, t: number): Promi
   const taxTerms = await taxTermsFor(env.DB, { mode: taxMode(s), country: sub.country, slugs: [sub.item_key], reverse: decision?.reverse });
   const shippingCents = netShipping(taxTerms, [{ slug: sub.item_key, cents: lineCents, extraCents: extras.cents }], saveCents, rate?.priceCents ?? 0);
 
+  const dutyTerms = await dutyTermsFor(env.DB, sub.country, [sub.item_key]);
+
   const id = createOrderId();
   const cycle = sub.cycles + 1;
   try {
@@ -321,7 +327,7 @@ async function renew(env: Env, s: Settings, sub: Subscription, t: number): Promi
       id, lines: [{ slug: sub.item_key, quantity: sub.quantity, addons: addr.addons ?? [] }],
       buyerName: addr.name, buyerEmail: email, buyerCountry: sub.country,
       buyerAddress: addr.address, buyerCity: addr.city, buyerPostalCode: addr.postalCode, buyerPhone: addr.phone,
-      buyerNote: null, ackPayInvoiced: true, ackReadPayPage: true, status: 'reserved', seal: orderSealKeys(),
+      buyerNote: null, ackPayInvoiced: true, ackReadPayPage: true, status: 'reserved', seal: orderSealKeys(), market: currentMarket(), duty: dutyTerms && { terms: dutyTerms },
       extraDiscounts: saveCents > 0 ? [{ title: 'Subscribe and save', amountCents: saveCents }] : [],
       shipping: rate ? { name: rate.name, quoteCents: shippingCents } : null,
       taxTerms, vatCheck: decision?.check ?? null, company, vatId, companyId: account?.id ?? null, companyBuyer: account ? sub.customer_id : null,
