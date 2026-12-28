@@ -6,6 +6,7 @@ import { FieldList } from './customFields';
 import type { FieldValue } from '../core/customFields';
 import { EAGER_CARDS, imageSrcSet, SIZES } from '../core/images';
 import type { PublicPlan } from '../core/subscriptions';
+import { fitQuantity, hasQuantityRule, quantityRule, type QuantityRule } from '../core/quantityRules';
 import type { Offer } from '../core/priceRules';
 import type { FC } from 'hono/jsx';
 import { Stars } from './reviews';
@@ -20,7 +21,8 @@ import { isNarrowed, priceValue, type Facets, type Filters } from '../core/filte
 import { LIMITS } from '../core/orderLimits';
 import { overpaymentThresholdLabel, paymentPolicy } from '../core/paymentPolicy';
 import { stockLabel } from '../core/stock';
-import { money } from '../lib/util';
+import { fmtDate, money } from '../lib/util';
+import { dueDate } from '../core/terms';
 import { OPTIONAL_ACK, PAY_INFO_PATH, PHONE_POLICY, REASSURANCE, STORE_NAME, TAGLINE } from '../core/store';
 import { LIVE_RETENTION } from '../core/retentionPolicy';
 import { centsToSats, formatBtc, isRateExpired, satsToInput, type BtcRate } from '../lib/btcRate';
@@ -51,13 +53,14 @@ export type ShopData = {
   /** By stock key: a slug, or `<slug>:<variant id>` for each variant. */
   /** Products with more than COMPACT_ABOVE variants, packed (shop.js unpacks them into `products`). */
   packed?: Record<string, PackedProduct>;
-  products: Record<string, { name: string; variant: string | null; options: string[] | null; product: string; priceCents: number; wasCents?: number; /** Exact price in sats when the product is priced in BTC. */ priceSats?: number; wasSats?: number; image: string; stock: number | null; /** Ship date when the item can be backordered (core/backorders.ts). */ backorder?: string; preorder?: string; /** Percent of a pre-order paid at checkout (core/deposits.ts). */ deposit?: number; /** Pay what you want (core/pwyw.ts): the bounds and suggestion, in the product's price unit. The server checks them again. */ pwyw?: PwywTerms }>;
+  products: Record<string, { /** How many a buyer can order (core/quantityRules.ts); left out: 1 up to maxPerPiece. */ rule?: QuantityRule; name: string; variant: string | null; options: string[] | null; product: string; priceCents: number; wasCents?: number; /** Exact price in sats when the product is priced in BTC. */ priceSats?: number; wasSats?: number; image: string; stock: number | null; /** Ship date when the item can be backordered (core/backorders.ts). */ backorder?: string; preorder?: string; /** Percent of a pre-order paid at checkout (core/deposits.ts). */ deposit?: number; /** Pay what you want (core/pwyw.ts): the bounds and suggestion, in the product's price unit. The server checks them again. */ pwyw?: PwywTerms }>;
   /** What can be added to a product (core/addons.ts), by its slug. */
   addons?: Record<string, PublicAddon[]>;
 };
 
 export function shopData(products: readonly Product[], stock: Record<string, number | null>, rate: BtcRate | null, backorder: Record<string, string> = {}): ShopData {
   const bo = (key: string) => (backorder[key] ? { backorder: backorder[key] } : {});
+  const ruled = (p: Product) => (hasQuantityRule(p) ? { rule: quantityRule(p) } : {});
   return {
     currency: CURRENCY,
     maxPerPiece: LIMITS.maxPerPiece,
@@ -65,8 +68,8 @@ export function shopData(products: readonly Product[], stock: Record<string, num
     invoiceHours: paymentPolicy.invoiceExpiryHours,
     // A BTC-priced product without a rate can't be bought, so the browser doesn't get it.
     products: Object.fromEntries(products.filter((p) => !p.unpriced && p.variants.length <= COMPACT_ABOVE).flatMap((p): [string, ShopData['products'][string]][] => (p.variants.length
-      ? p.variants.map((v) => [v.key, { name: p.name, variant: v.title, options: v.options, product: p.slug, priceCents: v.priceCents, ...(v.priceSats !== null ? { priceSats: v.priceSats } : {}), ...(saleOf(v.priceCents, v.compareAtCents) ? { wasCents: v.compareAtCents!, ...(v.compareAtSats !== null ? { wasSats: v.compareAtSats } : {}) } : {}), image: productImageUrl(v.image ?? p.image), stock: stock[v.key] ?? null, ...bo(v.key), ...(p.preorderNote ? { preorder: p.preorderNote, ...(p.depositPct ? { deposit: p.depositPct } : {}) } : {}) }])
-      : [[p.slug, { name: p.name, variant: null, options: null, product: p.slug, priceCents: p.priceCents, ...(p.priceSats !== null ? { priceSats: p.priceSats } : {}), ...(saleOf(p.priceCents, p.compareAtCents) ? { wasCents: p.compareAtCents!, ...(p.compareAtSats !== null ? { wasSats: p.compareAtSats } : {}) } : {}), image: productImageUrl(p.image), stock: stock[p.slug] ?? null, ...bo(p.slug), ...(p.preorderNote ? { preorder: p.preorderNote, ...(p.depositPct ? { deposit: p.depositPct } : {}) } : {}), ...(p.pwyw ? { pwyw: p.pwyw } : {}) }]]))),
+      ? p.variants.map((v) => [v.key, { name: p.name, variant: v.title, options: v.options, product: p.slug, priceCents: v.priceCents, ...(v.priceSats !== null ? { priceSats: v.priceSats } : {}), ...(saleOf(v.priceCents, v.compareAtCents) ? { wasCents: v.compareAtCents!, ...(v.compareAtSats !== null ? { wasSats: v.compareAtSats } : {}) } : {}), image: productImageUrl(v.image ?? p.image), stock: stock[v.key] ?? null, ...ruled(p), ...bo(v.key), ...(p.preorderNote ? { preorder: p.preorderNote, ...(p.depositPct ? { deposit: p.depositPct } : {}) } : {}) }])
+      : [[p.slug, { name: p.name, variant: null, options: null, product: p.slug, priceCents: p.priceCents, ...(p.priceSats !== null ? { priceSats: p.priceSats } : {}), ...(saleOf(p.priceCents, p.compareAtCents) ? { wasCents: p.compareAtCents!, ...(p.compareAtSats !== null ? { wasSats: p.compareAtSats } : {}) } : {}), image: productImageUrl(p.image), stock: stock[p.slug] ?? null, ...ruled(p), ...bo(p.slug), ...(p.preorderNote ? { preorder: p.preorderNote, ...(p.depositPct ? { deposit: p.depositPct } : {}) } : {}), ...(p.pwyw ? { pwyw: p.pwyw } : {}) }]]))),
  
     ...packedOf(products.filter((p) => !p.unpriced && p.variants.length > COMPACT_ABOVE), stock, backorder),
     ...(products.some((p) => !p.unpriced && p.addons?.length) ? { addons: Object.fromEntries(products.filter((p) => !p.unpriced && p.addons?.length).map((p) => [p.slug, publicAddons(p)])) } : {}),
@@ -354,7 +357,9 @@ export const ProductPage: FC<{ contents?: BundleContent[]; p: Product; stock: Re
   const date = backorder[key];
   const allSoldOut = (stockBy[p.slug] ?? null) !== null && (stockBy[p.slug] ?? 0) <= 0 && !backorder[p.slug];
   const soldOut = stock !== null && stock <= 0 && !date;
-  const cap = date ? LIMITS.maxPerPiece : Math.max(1, Math.min(LIMITS.maxPerPiece, stock ?? LIMITS.maxPerPiece));
+  const rule = quantityRule(p);
+  const cap = fitQuantity(rule, rule.max, date ? null : stock) || rule.min;
+  const terms = [rule.step > 1 ? t('Sold in cases of {n}.', { n: rule.step }) : '', rule.min > rule.step ? t('Minimum order: {n}.', { n: rule.min }) : '', p.maxQty !== null ? t('At most {n} per order.', { n: rule.max }) : ''].filter(Boolean).join(' ');
   const mainImage = v?.image ?? p.image;
   return (
     <section class="section product" data-slug={key} data-product={p.slug}>
@@ -429,9 +434,10 @@ export const ProductPage: FC<{ contents?: BundleContent[]; p: Product; stock: Re
                 <label for="qty">{t('Quantity')}</label>
                 <div class="stepper">
                   <button type="button" data-step="-1" aria-label={t('Fewer')}>−</button>
-                  <input id="qty" type="number" inputmode="numeric" min="1" max={String(cap)} value="1" />
+                  <input id="qty" type="number" inputmode="numeric" min={String(rule.min)} step={String(rule.step)} max={String(cap)} value={String(rule.min)} aria-describedby={terms ? 'qty-terms' : undefined} />
                   <button type="button" data-step="1" aria-label={t('More')}>+</button>
                 </div>
+                {terms ? <p class="hint qty-terms" id="qty-terms">{terms}</p> : null}
               </div>
               <div class="buy-actions">
                 <button type="button" class="btn btn-primary sf-lg" data-buy-now={key} data-buy-label={p.preorderNote ? t('Pre-order') : t('Buy now')} disabled={soldOut}>{soldOut ? t('Sold out') : p.preorderNote ? t('Pre-order') : t('Buy now')}</button>
@@ -592,10 +598,10 @@ const CheckoutLineTemplate: FC = () => (
   </template>
 );
 
-const Field: FC<{ id: string; label: string; name: string; type?: string; auto?: string; mode?: string; optional?: boolean }> = ({ id, label, name, type = 'text', auto, mode, optional }) => (
+const Field: FC<{ id: string; label: string; name: string; type?: string; auto?: string; mode?: string; optional?: boolean; maxlength?: number }> = ({ id, label, name, type = 'text', auto, mode, optional, maxlength }) => (
   <div class="field">
     <label for={id}>{label}{optional ? null : <span class="req" aria-hidden="true"> *</span>}</label>
-    <input id={id} name={name} type={type} autocomplete={auto} required={!optional} inputmode={mode as any} />
+    <input id={id} name={name} type={type} autocomplete={auto} required={!optional} maxlength={maxlength} inputmode={mode as any} />
     <p id={`${id}-error`} class="field-error" role="alert" hidden></p>
   </div>
 );
@@ -634,7 +640,7 @@ const TipBox: FC<{ t: TipSettings }> = ({ t: tips }) => (
   </fieldset>
 );
 
-export const CheckoutPage: FC<{ siteKey: string; turnstileSkipped: boolean; paymentsReady?: boolean; saveCheckout?: boolean; reminder?: boolean; contact: string; policies?: { path: string; title: string }[]; countries?: { code: string; name: string }[] | null; tips?: TipSettings | null; credit?: number; giftCard?: boolean; business?: boolean }> = ({ siteKey, turnstileSkipped, paymentsReady = true, saveCheckout = false, reminder = false, contact, policies = [], countries = null, tips = null, credit = 0, giftCard = false, business = false }) => (
+export const CheckoutPage: FC<{ siteKey: string; turnstileSkipped: boolean; paymentsReady?: boolean; saveCheckout?: boolean; reminder?: boolean; contact: string; policies?: { path: string; title: string }[]; countries?: { code: string; name: string }[] | null; tips?: TipSettings | null; credit?: number; giftCard?: boolean; business?: boolean; /** The company the signed-in buyer orders for (lib/companies.ts). */ company?: { name: string; vatId: string; /** The days it has to pay (core/terms.ts). */ termsDays: number | null } | null }> = ({ siteKey, turnstileSkipped, paymentsReady = true, saveCheckout = false, reminder = false, contact, policies = [], countries = null, tips = null, credit = 0, giftCard = false, business = false, company = null }) => (
   <section class="section" data-page="checkout" data-turnstile={siteKey ? 'on' : turnstileSkipped ? 'skip' : 'off'} data-payments={paymentsReady ? 'on' : 'off'} data-abandoned={saveCheckout ? 'on' : 'off'} data-phone={PHONE_POLICY}>
     <header class="sf-head">
       <p class="kicker">{STORE_NAME}</p>
@@ -701,16 +707,40 @@ export const CheckoutPage: FC<{ siteKey: string; turnstileSkipped: boolean; paym
             <label class="po-opt"><input type="radio" name="paysplit" value="deposit" checked /><span><b id="deposit-now"></b><br /><span class="muted" id="deposit-later"></span></span></label>
             <label class="po-opt"><input type="radio" name="paysplit" value="full" /><span id="deposit-full"></span></label>
           </fieldset>
+          {/* A company with payment terms (core/terms.ts); shop.js shows it, or says why this order is paid now. */}
+          {company?.termsDays ? (
+            <fieldset class="field pay-split" id="terms-box" hidden>
+              <legend>{t('When to pay')}</legend>
+              <div id="terms-options" class="pay-split" style="margin:0">
+                <label class="po-opt"><input type="radio" name="payterms" value="later" checked /><span><b>{t('Pay by {date}', { date: fmtDate(dueDate(Date.now(), company.termsDays), false) })}</b><br /><span class="muted">{t('Your company has {days} days to pay. Your order ships first, and you pay it in Bitcoin from your order page.', { days: company.termsDays })}</span></span></label>
+                <label class="po-opt"><input type="radio" name="payterms" value="now" /><span>{t('Pay now')}</span></label>
+              </div>
+              <p class="hint m-0" id="terms-note" role="status" hidden></p>
+            </fieldset>
+          ) : null}
         </div>
       </section>
       <form id="order-form" class="card" novalidate>
         <h2>{t('Your details')}</h2>
+        {company ? (
+          <div class="notice company-note" id="company-note" data-company={company.name}>
+            <p><b>{t('You are ordering for {company}.', { company: company.name })}</b> {company.vatId ? t('VAT number: {number}', { number: company.vatId }) : null}</p>
+            <p>{t('The order is made out to the company, and its managers can see it.')}</p>
+            {business && company.vatId ? <p id="vat-note" role="status"></p> : null}
+          </div>
+        ) : null}
         <div class="fields">
           <Field id="f-name" label={t('Name')} name="name" auto="name" />
           <Field id="f-email" label={t('Email')} name="email" type="email" auto="email" mode="email" />
           {saveCheckout ? <p class="hint" id="f-email-saved" style="margin-top:-8px">{reminder ? t('We save your cart with this email for 30 days, so you can come back to it, and may send you one reminder.') : t('We save your cart with this email for 30 days, so you can come back to it.')}</p> : null}
+          {company ? (
+            <div class="field" id="company-address-box" hidden>
+              <label for="company-address">{t('Deliver to')}</label>
+              <select id="company-address"><option value="">{t('Another address')}</option></select>
+            </div>
+          ) : null}
           {countries ? <CountrySelect countries={countries} /> : <Field id="f-country" label={t('Country')} name="country" auto="country-name" />}
-          {business ? (
+          {business && !company ? (
             <div id="business-box" class="fields">
               <label class="check"><input type="checkbox" id="f-business" /> {t('Buying for a business')}</label>
               <div id="business-fields" class="fields" hidden>
@@ -738,6 +768,7 @@ export const CheckoutPage: FC<{ siteKey: string; turnstileSkipped: boolean; paym
             {PHONE_POLICY !== 'off' ? <Field id="f-phone" label={PHONE_POLICY === 'optional' ? 'Phone (optional)' : 'Phone'} name="phone" type="tel" auto="tel" optional={PHONE_POLICY === 'optional'} /> : null}
           </div>
           <p class="hint" id="digital-note" hidden>{t('Everything in your cart is a download, so there is nothing to ship. Your download links arrive by email once the payment confirms.')}</p>
+          {company ? <Field id="f-po" label={t('Your order number (optional)')} name="poNumber" auto="off" optional maxlength={40} /> : null}
           <div class="field">
             <label for="f-note">{t('Note (optional)')}</label>
             <textarea id="f-note" name="note" rows={3} maxlength={1000}></textarea>

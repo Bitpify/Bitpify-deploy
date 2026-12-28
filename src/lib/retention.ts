@@ -8,6 +8,7 @@ import { closeOrder, erasePii, eraseShippingDetails, ERASED, ORDER_SELECT } from
 import { now } from './util';
 import { RETENTION_DEFAULTS, retentionPolicy } from '../core/retentionPolicy';
 import { pruneCheckouts } from './checkouts';
+import { pruneInvites } from './companies';
 import { LOG_READ_DAYS } from './apiTokens';
 import { pruneLabelFiles } from './parcels/files';
 
@@ -94,7 +95,7 @@ export async function runRetention(env: Env, s: Settings, t = now()): Promise<Re
   {
     const { results } = await db.prepare(
       `SELECT o.id FROM orders o JOIN cms_order_meta m ON m.order_id = o.id
-        WHERE o.status = 'shipped' AND m.pii_erased_at IS NULL
+        WHERE o.status = 'shipped' AND m.pii_erased_at IS NULL AND o.balance_open = 0 -- on payment terms: kept until it is paid
           AND ((m.delivered_at IS NOT NULL AND m.delivered_at < ?1)
             OR (m.delivered_at IS NULL AND m.shipped_at IS NOT NULL AND m.shipped_at < ?2))
         LIMIT ${BATCH}`,
@@ -121,6 +122,9 @@ export async function runRetention(env: Env, s: Settings, t = now()): Promise<Re
 
   // Abandoned checkouts: 30 days after their last change (lib/checkouts.ts).
   done.checkouts = await pruneCheckouts(db, t).catch(() => 0);
+
+  // Invitations to a company nobody answered (lib/companies.ts).
+  done.companyInvites = await pruneInvites(env, t).catch(() => 0);
 
   // Kept label and invoice files (lib/parcels/files.ts).
   await pruneLabelFiles(db, t);

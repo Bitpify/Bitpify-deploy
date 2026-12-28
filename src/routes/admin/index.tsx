@@ -30,6 +30,7 @@ import { getBtcRate, setDisplayRate } from '../../lib/btcRate';
 import { bumpHtmlCache } from '../../core/htmlCacheVersion';
 import type { Child } from 'hono/jsx';
 import { BREACHED_MESSAGE, passwordBreached } from '../../lib/pwned';
+import { listCompanies } from '../../lib/companies';
 import { mailConfigured, resetEmail, securityNoticeEmail, sendMail } from '../../lib/mail';
 import { pendingSetupCards } from '../../lib/setupCards';
 import { SetupCards } from '../../views/setupCards';
@@ -49,6 +50,9 @@ import productAddons from './productAddons';
 import theme from './theme';
 import collections from './collections';
 import discounts from './discounts';
+import catalogs from './catalogs';
+import { asStaffFor } from '../../lib/catalogs';
+import companies from './companies';
 import priceRules from './priceRules';
 import giftCards from './giftCards';
 import shipping from './shipping';
@@ -63,6 +67,7 @@ import orderTools from './orderTools';
 import exchangesAdmin from './exchanges';
 import orderChangeAdmin from './orderChange';
 import balanceAdmin from './balance';
+import termsAdmin from './terms';
 import { blogAdmin, contentApi, pagesAdmin, policiesAdmin } from './content';
 import { bulkTranslateRoutes, translateRoutes } from './translations';
 import customers from './customers';
@@ -581,7 +586,8 @@ admin.get('/', async (c) => {
   const [counts, recent] = await db.batch<any>([
     db.prepare(`SELECT
         SUM(o.status = 'reserved') AS requests,
-        SUM(o.status = 'paid' AND o.balance_open = 0) AS to_ship,
+        SUM(o.status = 'paid' AND (o.balance_open = 0 OR o.terms_days IS NOT NULL)) AS to_ship,
+        (SELECT COUNT(*) FROM order_balances b JOIN orders x ON x.id = b.order_id WHERE x.terms_days IS NOT NULL AND x.balance_open = 1 AND x.status IN ('paid', 'shipped') AND b.due_at < CAST(strftime('%s', 'now') AS INTEGER) * 1000) AS overdue,
         SUM(o.status = 'awaiting_payment' AND COALESCE(m.flag,'') = '') AS unpaid,
         SUM(o.status = 'awaiting_payment' AND m.flag = 'processing') AS confirming,
         SUM(m.flag = 'needs_attention' OR (m.flag = 'invoice_expired' AND o.status = 'awaiting_payment')) AS attention,
@@ -618,6 +624,7 @@ admin.get('/', async (c) => {
     [seeOrders, '/admin/orders?tab=invoiced', k.unpaid ?? 0, 'invoices awaiting payment', 'clock'],
     [seeOrders, '/admin/orders?tab=invoiced', k.confirming ?? 0, 'payments confirming on-chain', 'bitcoin'],
     [seeOrders, '/admin/orders/issues', seeOrders ? await countOpenIssues(db) : 0, 'payment issues to resolve', 'alert'],
+    [seeOrders, '/admin/orders?tab=overdue', k.overdue ?? 0, 'payments overdue', 'clock'],
     [seeOrders, '/admin/orders?tab=attention', k.attention ?? 0, 'orders need attention', 'alert'],
     [seeOrders, '/admin/orders?tab=shipped', k.no_tracking ?? 0, 'shipped without tracking', 'truck'],
     [seeOrders, '/admin/orders?tab=shipped', k.returns ?? 0, 'return requests', 'back'],
@@ -706,6 +713,9 @@ admin.get('/search', async (c) => {
         db.prepare(seeDiscounts ? "SELECT id, code, title, method FROM discounts WHERE title LIKE ?1 ESCAPE '\\' OR code LIKE ?1 ESCAPE '\\' ORDER BY title LIMIT 10" : 'SELECT id, code, title, method FROM discounts WHERE 0 AND ?1').bind(like(q)),
       ])
     : [{ results: [] }, { results: [] }];
+  // Company names are sealed: read and compared here.
+  const firms = q && seeAccounts ? (await listCompanies(db)).filter((x) => x.name.toLowerCase().includes(q.toLowerCase()) || (x.vatId && x.vatId.toLowerCase() === q.toLowerCase())).slice(0, 10) : [];
+  if (firms.length) await logAccess(c, 'Viewed companies in search', firms.map((x) => x.id).join(', '));
   return render(c, 'Search', 'home', (
     <div class="page">
       <PageHeader title={`Search: “${q}”`} />
@@ -729,6 +739,10 @@ admin.get('/search', async (c) => {
         ))}</tbody></table>
       </div> : null}
       {seeOrders ? <div class="card card-flush"><div class="card-h" style="padding-bottom:12px"><h2>Orders</h2></div><OrderTable compact orders={os.results} /></div> : null}
+      {firms.length ? <div class="card card-flush mt-16">
+        <div class="card-h" style="padding-bottom:12px"><h2>Companies</h2></div>
+        <table class="tbl"><tbody>{firms.map((x) => <tr data-href={`/admin/companies/${x.id}`}><td><a href={`/admin/companies/${x.id}`}><b>{x.name}</b></a></td><td class="muted">{x.vatId}</td></tr>)}</tbody></table>
+      </div> : null}
       {seeAccounts ? <div class="card mt-16">
         <h2 class="mb-8">Accounts</h2>
         {accounts.length ? accounts.map((x) => <div style="padding:4px 0"><a href={`/admin/customers/view?k=${x.email_key}`}>{x.first_name} {x.last_name}</a> <span class="muted">{x.email}</span></div>) : <p class="muted m-0">None (accounts are found by exact email)</p>}
@@ -737,12 +751,19 @@ admin.get('/search', async (c) => {
   ));
 });
 
+// An order of a company is changed, exchanged and added to at the company's prices (lib/catalogs.ts).
+admin.use('/orders/*', async (c, next) => {
+  const id = /^\/admin\/orders\/([A-Z]{2,8}-\d{8}-[a-f0-9]{8})(?:\/|$)/.exec(c.req.path)?.[1];
+  const order = id ? await c.env.DB.prepare('SELECT company_id FROM orders WHERE id = ?1').bind(id).first<{ company_id: string | null }>() : null;
+  return asStaffFor(c.env.DB, order?.company_id, () => next());
+});
 admin.route('/orders/abandoned', checkoutsAdmin);
 admin.route('/orders/issues', issuesAdmin);
 admin.route('/orders', labelsAdmin);
 admin.route('/orders', exchangesAdmin);
 admin.route('/orders', orderChangeAdmin);
 admin.route('/orders', balanceAdmin);
+admin.route('/orders', termsAdmin);
 admin.route('/orders', orderTools);
 admin.route('/orders', orders);
 admin.route('/subscriptions', subscriptionsAdmin);
@@ -768,6 +789,7 @@ admin.route('/theme', theme);
 admin.route('/collections', collections);
 // Before the discounts, so /discounts/price-rules is not read as a discount id.
 admin.route('/discounts/price-rules', priceRules);
+admin.route('/catalogs', catalogs);
 admin.route('/discounts', discounts);
 admin.route('/gift-cards', giftCards);
 admin.route('/pages', pagesAdmin);
@@ -786,6 +808,7 @@ admin.route('/settings/locations', locations);
 admin.route('/analytics', analytics);
 admin.route('/stock', stock);
 admin.route('/customers', customers);
+admin.route('/companies', companies);
 admin.route('/newsletter', newsletter);
 admin.route('/settings', settings);
 

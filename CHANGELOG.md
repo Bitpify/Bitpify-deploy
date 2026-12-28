@@ -4,6 +4,31 @@ All notable changes to Bitpify. Versions follow [Semantic Versioning](https://se
 
 ## Unreleased
 
+## 1.9.0 — 2026-12-28
+
+Business buyers: company accounts with several buyers, products and prices of their own, orders paid later by a due date, and minimums and case sizes. Nothing changes until you set one up.
+
+### Upgrading from 1.8.0
+1. `git pull && npm ci`, then `npm run upgrade:check`.
+2. **Migrations `0084` to `0087`** (all additive): run `wrangler d1 migrations apply` **before** `deploy`.
+3. **If a program of yours reads the status `paid` as money received:** before you give a company payment terms, make it check `balance_due_cents`, or use the webhook `order.paid`. An order on terms has the status `paid` as soon as it is accepted.
+4. **If you read a CSV by column position:** four columns were added at the end of the orders CSV, and four at the end of the products CSV.
+5. **If you charge VAT and want to let companies pay later:** these orders count in the VAT report on the day they are paid, and unpaid ones are listed apart. In many countries the VAT is due earlier: ask your accountant first.
+
+### Changes
+
+- **Quantity rules: a minimum, a case size and a maximum per product.** Sell by the case (12, 24, 36), from a smallest order up, or more of one item than the shop's own limit. The product page says the rule, its quantity box and the cart follow it, and checkout enforces it. Fewer left than the smallest order shows as sold out. Orders you create yourself and the counter can be for any number. In the product CSV and the Admin API too. Nothing changes for products without a rule. See [docs/selling.md](docs/selling.md#quantity-rules). *Migration 0084.*
+- **Company accounts.** *Customers → Companies*: a business customer with several buyers. You add the company and invite its people by email; each accepts in their own account. Their orders are then made out to the company, with its own name and VAT number. Managers see all orders of the company and keep its people and delivery addresses. Checkout offers those addresses. You can start an order for a company from its page. Everything that names someone is stored encrypted. Nothing changes for a shop without companies. See [docs/business.md](docs/business.md). *Migration 0085.*
+- **Catalogs: products and prices per company.** *Discounts → Catalogs*: choose the products a company's buyers see, a percentage off, a price of its own for any item, quantities per product and a smallest order. Pick the catalog on the company's page. A price rule can be for one catalog, and codes and other discounts apply only where the catalog allows them. A product can also be *for companies only*: nobody else finds it. In the product CSV and the Admin API as `company_only`. See [docs/business.md](docs/business.md#catalogs). *Migration 0086.*
+- **Payment terms: a company pays later.** On the company's page, enter the days it has to pay, and optionally the most it may owe. Its buyers can then choose at checkout to pay by the due date. The order ships like a paid one, and they pay it in Bitcoin from the order page, at that day's rate. The buyer and the company's address for invoices get reminders before and after the date; *Orders* has the tabs *Payment due* and *Overdue*. You can change the date, take something off, or put an order you created on terms. It counts as a sale when it is paid; the VAT report lists unpaid ones apart. Off until you give a company terms. See [docs/business.md](docs/business.md#payment-terms). *Migration 0087.*
+- **The buyer's own order number.** Buyers of a company can enter it at checkout. It is on the order, the emails and the printed invoice, and the Orders search finds it.
+- **If a program of yours treats the status `paid` as money received:** an order on payment terms has that status before it is paid. Check `balance_due_cents`, or use the webhook `order.paid`, which is sent only when nothing is left to pay. New webhook event `order.on_terms` (an endpoint for all events gets it too); new order fields `terms_days`, `due_at`, `taken_off_cents` and `po_number`. The buyer's details of such an order are kept until it is paid or cancelled.
+- Admin API orders have `company_id`, webhook orders have it when there is one, and the orders CSV has four new columns at the end (`company_id`, `terms_days`, `payment_due`, `po_number`).
+- **Fixed: messages on account pages were too pale to read on light shop themes** ("Saved", errors, and the note to confirm an email address).
+- **Fixed: account pages scrolled sideways on phones** when they showed a table of orders.
+- A customer's number of paid orders on the order page no longer counts one of which only the deposit is paid.
+- The most of one item in an order you create or change yourself is now 10,000 (it was 200, and 100 when editing an order request). The products CSV has four more columns at the end (`min_quantity`, `case_size`, `max_quantity`, `company_only`).
+
 ## 1.8.0 — 2026-12-28
 
 Made to order: engraving, gift boxes and other extras on a product, pre-orders with a deposit, products that go on sale at a set time, and options, add-ons and theme text in every language you sell in. The new features are off until you set them up.

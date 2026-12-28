@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 MrCryptHODL, trading as Bitpify.com, and the Bitpify contributors.
 
-import { chosenPrice, getProducts, resolveKey, splitKey, STOCK_KEY_RE, type Product } from "./catalog.ts";
+import { formatMoney, chosenPrice, getProducts, resolveKey, splitKey, STOCK_KEY_RE, type Product } from "./catalog.ts";
 import { depositPcts } from "./deposits.ts";
+import { cleanPo, termsItems, type CompanyTerms } from "./terms.ts";
+import { currentCatalog } from "./catalogView.ts";
+import { fitsRule, MAX_ORDER_QTY, MAX_PLAN_QTY, quantityError, quantityRule } from "./quantityRules.ts";
 import { cleanPicks, MAX_CART_BYTES, mergeLines, resolveLine, type LineAddons, type Picks } from "./addons.ts";
 import { parseTipChoice, priceTip, tipSettings, type TipChoice } from "./pwyw.ts";
 import { applyPriceRules, customerSegments, loadPriceRules, type Break } from "./priceRules.ts";
@@ -21,6 +24,7 @@ import { isSameOrigin, json } from "./http.ts";
 import { issueCheckoutInvoice } from "../lib/autoInvoice.ts";
 import { sendReceivedEmail } from "../lib/orderEmails.ts";
 import { getOrder, orderLink } from "../lib/orders.ts";
+import { acceptOnTerms } from "../lib/terms.ts";
 import { creditOn } from "../lib/credit.ts";
 import { giftCardsOn, redeemableGiftCard } from "../lib/giftcards.ts";
 import { withLiveRates } from "../lib/parcels/rates.ts";
@@ -92,6 +96,10 @@ export type ParsedOrder = {
   tip: TipChoice | null;
   /** What the page showed as the deposit, when the buyer pays a pre-order in two; null: all of it now. */
   deposit: number | null;
+  /** Pay later: the days the page showed (core/terms.ts); null: pay now. Only for a company with such terms. */
+  payLater: number | null;
+  /** The company's own reference for the order. */
+  poNumber: string | null;
   buyerName: string;
   buyerEmail: string;
   buyerCountry: string;
@@ -149,6 +157,8 @@ export function parseOrderPayload(body: unknown): ParsedOrder | FieldError {
       shippingSeenCents: null,
       tip: null,
       deposit: null,
+      payLater: null,
+      poNumber: null,
       useCredit: false,
       giftCode: null,
       business: null,
@@ -199,7 +209,7 @@ export function parseOrderPayload(body: unknown): ParsedOrder | FieldError {
     if (!line || typeof line !== "object" || Array.isArray(line)) return invalid("lines");
     const row = line as Record<string, unknown>;
     if (typeof row.slug !== "string" || !STOCK_KEY_RE.test(row.slug)) return invalid("lines.slug");
-    if (!Number.isInteger(row.qty) || (row.qty as number) < 1 || (row.qty as number) > LIMITS.maxPerPiece) return invalid("lines.qty");
+    if (!Number.isInteger(row.qty) || (row.qty as number) < 1 || (row.qty as number) > MAX_ORDER_QTY) return invalid("lines.qty");
     if (row.plan != null && (!Number.isInteger(row.plan) || (row.plan as number) < 1)) return invalid("lines.plan");
     // A chosen amount is a whole number of minor units; its bounds are the product's (checked in placeOrder and reserveOrder).
     if (row.amount != null && (typeof row.amount !== "number" || !Number.isSafeInteger(row.amount) || row.amount < 0)) return { error: "invalid", field: "lines.amount", slug: row.slug };
@@ -218,10 +228,14 @@ export function parseOrderPayload(body: unknown): ParsedOrder | FieldError {
   // The same item twice is only a cart line of its own when its add-ons differ; the price and plan must be the same.
   const lines = mergeLines(sent, (a, b) => a.plan === b.plan && a.amount === b.amount && a.backorder === b.backorder);
   if ("clash" in lines) return { error: "invalid", field: "lines.slug", slug: lines.clash };
-  if (lines.some((l) => l.quantity > LIMITS.maxPerPiece)) return invalid("lines.qty");
+  if (lines.some((l) => l.quantity > MAX_ORDER_QTY)) return invalid("lines.qty");
 
   // The deposit the page showed, when the buyer pays a pre-order in two (core/deposits.ts). Left out: all of it now.
   if (record.deposit != null && (!Number.isSafeInteger(record.deposit) || (record.deposit as number) < 1)) return invalid("deposit");
+
+  if (record.payLater != null && (!Number.isSafeInteger(record.payLater) || (record.payLater as number) < 1)) return invalid("payLater");
+  const poNumber = cleanPo(record.poNumber);
+  if (poNumber === "bad") return invalid("poNumber");
 
   const tip = parseTipChoice(record.tip);
   if (tip === "invalid") return invalid("tip");
@@ -260,6 +274,8 @@ export function parseOrderPayload(body: unknown): ParsedOrder | FieldError {
     shippingSeenCents: Number.isSafeInteger(record.shippingCents) ? (record.shippingCents as number) : null,
     tip,
     deposit: (record.deposit as number | null | undefined) ?? null,
+    payLater: (record.payLater as number | null | undefined) ?? null,
+    poNumber,
     business,
   };
 }
@@ -284,6 +300,16 @@ export function unitPriceOf(p: Product | undefined, l: { slug: string; amount?: 
   const priced = chosenPrice(p, l.slug, l.amount);
   return priced.ok ? { cents: priced.unitCents, chosen: true } : null;
 }
+
+/** Said to a company's buyers; shop.js has both in the page's language. */
+export const NO_CODES = "Discount codes can’t be used with your company’s prices.";
+export const NO_PLANS = "Subscriptions aren’t offered with your company’s prices. Buy it once.";
+
+/** The smallest order of the buyer's catalog when these goods, at its prices, are under it; else null. */
+export const belowMinimum = (goodsCents: number): number | null => {
+  const min = currentCatalog()?.minOrderCents ?? 0;
+  return goodsCents < min ? min : null;
+};
 
 /**
  * The price breaks (core/priceRules.ts) and discounts (core/discounts.ts) these
@@ -325,9 +351,12 @@ export async function pickDiscounts(
   const lineCents = priced.map((l) => (isGift(l.slug) ? 0 : l.unitPriceCents * l.quantity));
   const lineSlugs = priced.map((l) => l.slug);
   const [all, rules] = await Promise.all([loadLiveDiscounts(db), loadPriceRules(db)]);
-  const live = anonymous ? all.filter((d) => !d.oncePerCustomer) : all;
+  // A company's catalog has its own prices: codes and automatic discounts only on top where it says so.
+  const catalog = currentCatalog(), ownPrices = !!catalog && !catalog.allowDiscounts;
+  const refused = ownPrices ? NO_CODES : "This code isn’t valid.";
+  const live = ownPrices ? [] : anonymous ? all.filter((d) => !d.oncePerCustomer) : all;
   if (!live.length && !rules.length) {
-    const codeErrors = codes.map((code) => ({ code, message: "This code isn’t valid." }));
+    const codeErrors = codes.map((code) => ({ code, message: refused }));
     return { applied: [], waiting: [], codeErrors, subtotalCents, goodsCents, lineExtras, discountCents: 0, breaks: [], breakCents: 0, lineBreaks: {}, freeShipping: false, lineCents, lineSlugs };
   }
   // A price the buyer named is not lowered again: those lines neither count towards a discount nor receive one.
@@ -345,7 +374,7 @@ export async function pickDiscounts(
   const forDiscounts = cart.map((l) => soldAt.get(l.key) ?? l).filter((l) => !breaks.noDiscount.has(l.key));
   const r = chooseDiscounts(live, codes, forDiscounts, Date.now(), usage, shippingCentsFor(subtotalCents - breaks.breakCents));
   const discountCents = Math.min(goodsCents - breaks.breakCents, r.applied.reduce((n, a) => n + a.amountCents, 0));
-  return { applied: r.applied, waiting: r.waiting, codeErrors: r.errors, subtotalCents, goodsCents, lineExtras, discountCents, breaks: breaks.breaks, breakCents: breaks.breakCents, lineBreaks: breaks.lineBreaks, freeShipping: r.applied.some((a) => a.freeShipping), lineCents, lineSlugs };
+  return { applied: r.applied, waiting: r.waiting, codeErrors: ownPrices ? r.errors.map((e) => ({ ...e, message: refused })) : r.errors, subtotalCents, goodsCents, lineExtras, discountCents, breaks: breaks.breaks, breakCents: breaks.breakCents, lineBreaks: breaks.lineBreaks, freeShipping: r.applied.some((a) => a.freeShipping), lineCents, lineSlugs };
 }
 
 /**
@@ -412,6 +441,8 @@ export async function placeOrder(input: {
   autoInvoice?: boolean;
   /** The signed-in shopper, if any. Subscription lines need a verified account. */
   customer?: { id: string; verified: boolean } | null;
+  /** The company that customer buys for (lib/companies.ts). Its own name and VAT number go on the order, not what the page sent. */
+  company?: { id: string; name: string; vatId: string } & Partial<CompanyTerms> | null;
   /** Overrides the pickup code generator (tests: forcing a collision). */
   newPickupCode?: () => string;
 }): Promise<Response> {
@@ -462,6 +493,13 @@ export async function placeOrder(input: {
   });
   if (unknown) return json(400, { error: "invalid", field: "lines.slug", slug: unknown.slug });
 
+  // The shop's limit per item, and each product's own minimum, case size and maximum (core/quantityRules.ts).
+  for (const l of parsed.lines) {
+    const rule = quantityRule(products.get(splitKey(l.slug).slug)!);
+    if (!fitsRule(rule, l.quantity)) return json(400, { error: "invalid", field: "lines.qty", slug: l.slug, rule, message: quantityError(rule, l.quantity) });
+    if (l.plan != null && l.quantity > MAX_PLAN_QTY) return json(400, { error: "invalid", field: "lines.qty", slug: l.slug, rule: { ...rule, max: MAX_PLAN_QTY }, message: `A subscription can hold at most ${MAX_PLAN_QTY} of an item.` });
+  }
+
   // Pay what you want (core/pwyw.ts): such a line needs the buyer's amount, inside the product's terms; any other
   // line must not carry one. A subscription can't be pay what you want (a renewal has nobody to choose its amount).
   for (const l of parsed.lines) {
@@ -485,6 +523,11 @@ export async function placeOrder(input: {
   const digitalOnly = allDigital(parsed.lines.map((l) => products.get(splitKey(l.slug).slug)?.kind));
   if (digitalOnly) {
     parsed.buyerAddress = null; parsed.buyerCity = null; parsed.buyerPostalCode = null; parsed.buyerPhone = null; parsed.buyerLocker = null;
+  }
+
+  const catalog = currentCatalog();
+  if (catalog && parsed.lines.some((l) => l.plan != null)) {
+    return json(400, { error: "invalid", field: "lines.plan", slug: parsed.lines.find((l) => l.plan != null)!.slug, message: NO_PLANS });
   }
 
   // Subscription lines: a verified account (renewal invoices go to its email),
@@ -537,6 +580,8 @@ export async function placeOrder(input: {
   const picked = await pickDiscounts(db, [...products.values()], parsed.lines, parsed.discountCodes, emailIdx, (goodsCents) =>
     digitalOnly ? 0 : freeShippingValue(zones, parsed.buyerCountry, goodsCents - planCents, weightG, parsed.shippingRate, planLines.length > 0),
     input.customer?.verified ? input.customer.id : null);
+  const short = belowMinimum(picked.goodsCents);
+  if (short) return json(400, { error: "invalid", field: "lines.total", minOrderCents: short, message: `The smallest order is ${formatMoney(short)}.` });
   const refused = picked.codeErrors[0];
   if (refused) return json(400, { error: "invalid", field: "discountCode", code: refused.code, message: refused.message });
   // Price breaks, then codes and automatic discounts, then the subscription saving; never below zero.
@@ -579,11 +624,13 @@ export async function placeOrder(input: {
   // A business buyer's VAT number is checked here, whatever the page said (lib/vies.ts). Reverse charge takes the VAT
   // out; every doubt leaves it in.
   const mode = taxMode(taxSettings);
-  const business = taxSettings.tax_business ? parsed.business : null;
-  if (business?.vatId && isEuCountry(countryCode(parsed.buyerCountry)) && !parseBuyerVat(business.vatId, parsed.buyerCountry)) {
+  const member = input.customer?.verified ? input.company ?? null : null;
+  const business = member ? { company: member.name, vatId: member.vatId || null, sawReverse: !!parsed.business?.sawReverse } : taxSettings.tax_business ? parsed.business : null;
+  if (!member && business?.vatId && isEuCountry(countryCode(parsed.buyerCountry)) && !parseBuyerVat(business.vatId, parsed.buyerCountry)) {
     return json(400, { error: "invalid", field: "business.vatId" });
   }
-  const decision = business ? await decideVat(db, sealKeys.indexer, taxSettings, { vatId: business.vatId, country: parsed.buyerCountry, pickup: rate?.kind === "pickup" }, {
+  // Without "Buying for a business" (Settings → Taxes) nobody buys without VAT: the number is only printed.
+  const decision = business && taxSettings.tax_business ? await decideVat(db, sealKeys.indexer, taxSettings, { vatId: business.vatId, country: parsed.buyerCountry, pickup: rate?.kind === "pickup" }, {
     fetchImpl: input.fetchImpl,
     claim: async () => (await claimIpSlot(db, await viesKey(sealKeys.indexer, ip), VIES_PER_IP_HOUR, Date.now())) !== null,
   }) : null;
@@ -621,6 +668,14 @@ export async function placeOrder(input: {
   if (parsed.useCredit) {
     if (!creditOn(taxSettings) || !input.customer?.verified) return json(409, { error: "balance_changed" });
     tenderAccounts.push(creditAccount(input.customer.id));
+  }
+
+  // Pay later: the company's own terms, for goods that ship, and nothing from a balance. Its limit is checked with the reservation.
+  const payLater = parsed.payLater;
+  if (payLater !== null) {
+    if (tenderAccounts.length) return json(400, { error: "invalid", field: "payLater", message: "Store credit and gift cards can’t be used on an order you pay later." });
+    if (parsed.deposit !== null) return json(400, invalid("payLater"));
+    if (!member || member.termsDays !== payLater || !termsItems(products, parsed.lines)) return json(409, { error: "terms_changed" });
   }
 
   // Paid in two only when the buyer chose it and these items allow it. The amount is worked out with the reservation.
@@ -679,7 +734,11 @@ export async function placeOrder(input: {
     taxTerms,
     vatCheck: decision?.check ?? null,
     company: business?.company ?? null,
-    vatId: decision?.vatId ?? null,
+    vatId: decision?.vatId ?? member?.vatId ?? null,
+    companyId: member?.id ?? null,
+    companyBuyer: member ? input.customer!.id : null,
+    termsDays: payLater,
+    poNumber: member ? parsed.poNumber : null,
     tip: tip.cents > 0 ? { cents: tip.cents, maxPct: tips.maxPercent } : null,
     deposit: pcts ? { pcts, expectCents: parsed.deposit } : null,
     tender: tenderAccounts.length ? { accounts: tenderAccounts, extraDueCents: shippingCents + vatOnTop(taxTerms, vat) } : null,
@@ -720,6 +779,9 @@ export async function placeOrder(input: {
     if (error instanceof StockError && error.code === "deposit") {
       return json(409, { error: "deposit_changed" });
     }
+    if (error instanceof StockError && error.code === "terms") {
+      return json(409, { error: "terms_changed" });
+    }
     if (error instanceof StockError && error.code === "discount") {
       return json(409, { error: "discount_unavailable" });
     }
@@ -748,7 +810,8 @@ export async function placeOrder(input: {
         name: parsed.buyerName, address: parsed.buyerAddress || null, city: parsed.buyerCity || null,
         postalCode: parsed.buyerPostalCode || null, phone: parsed.buyerPhone,
         // Each renewal is priced for the business again (lib/subscriptions.ts).
-        ...(business ? { company: business.company, vatId: decision!.vatId } : {}),
+        // For a company account only its id: the renewal reads its name and number as they are then.
+        ...(member ? { companyAccount: member.id } : business ? { company: business.company, vatId: decision?.vatId ?? business.vatId } : {}),
         // And made with the same add-ons, for as long as the product offers them.
         ...(l.addons.some((a) => Object.keys(a.picks).length) ? { addons: l.addons } : {}),
       }, rowAad("subscriptions", id));
@@ -773,9 +836,21 @@ export async function placeOrder(input: {
   // the buyer then sees the manual-invoice page. See lib/autoInvoice.ts.
   // The IP slot was already claimed above; a failed reserve deletes it.
   // An order a balance may cover in full is paid inside the next call: announce it first, so order.created comes before order.paid.
-  if (reserved.tenderCents > 0) await emitWebhook({ DB: db }, 'order.created', reserved.id, { ctx: input.ctx });
+  const byHand = input.autoInvoice === undefined ? !autoInvoiceEnabled() : input.autoInvoice === false;
+  if (reserved.tenderCents > 0 || payLater !== null) await emitWebhook({ DB: db }, 'order.created', reserved.id, { ctx: input.ctx });
   let checkoutUrl: string | undefined;
-  if (input.autoInvoice !== false) {
+  if (payLater !== null) {
+    // Accepted at once, or by staff in a shop that approves each order by hand. A failure leaves an order request for staff.
+    if (!byHand) {
+      try {
+        const full = input.env as unknown as Env, done = await acceptOnTerms(full, taxSettings, (await getOrder(db, reserved.id))!, { days: payLater, shippingCents, quiet: true });
+        if (done.ok) checkoutUrl = await orderLink(full, reserved.id);
+        else console.warn("payment terms", reserved.id, done.error);
+      } catch {
+        console.warn("payment terms failed", reserved.id);
+      }
+    }
+  } else if (input.autoInvoice !== false) {
     checkoutUrl = await issueCheckoutInvoice({
       db,
       env: input.env,
@@ -789,8 +864,8 @@ export async function placeOrder(input: {
   // Staff approve each order by hand (payment.autoInvoice off): tell the buyer right away that the request
   // arrived and nothing is charged yet. A failure here never fails the order; it shows on the order's timeline.
   // The every-minute job skips an order that already has this email (received_email_at).
-  const byHand = input.autoInvoice === undefined ? !autoInvoiceEnabled() : input.autoInvoice === false;
-  if (byHand) {
+  // The same when an order to be paid later could not be accepted by itself.
+  if (byHand || (payLater !== null && !checkoutUrl)) {
     const task = (async () => {
       try {
         const order = await getOrder(db, reserved.id);
@@ -809,7 +884,7 @@ export async function placeOrder(input: {
     await db.prepare("INSERT INTO cms_order_meta (order_id, source, updated_at, preorder_note) VALUES (?1, 'web', ?2, ?3) ON CONFLICT(order_id) DO UPDATE SET preorder_note = excluded.preorder_note")
       .bind(reserved.id, Date.now(), preorder.slice(0, 300)).run();
   }
-  if (!reserved.tenderCents) await emitWebhook({ DB: db }, 'order.created', reserved.id, { ctx: input.ctx });
+  if (!reserved.tenderCents && payLater === null) await emitWebhook({ DB: db }, 'order.created', reserved.id, { ctx: input.ctx });
   // Covered in full: there is no invoice to send the buyer to, so they go to their order page, which says it is paid.
   if (!checkoutUrl && reserved.tenderCents > 0 && (await getOrder(db, reserved.id))?.status !== 'reserved') {
     checkoutUrl = await orderLink(input.env as unknown as Env, reserved.id);

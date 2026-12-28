@@ -19,8 +19,10 @@ import { cleanLines, completeCheckout, isCheckoutToken, saveCheckout } from '../
 import { clientIp, isEmail, now, str } from '../lib/util';
 import { INDEX_CHECK, PHONE_POLICY, type PhonePolicy } from '../core/store';
 import { depositCents, depositPcts } from '../core/deposits';
+import { owedBy, termsItems, termsOffer } from '../core/terms';
+import { fitsRule, MAX_ORDER_QTY, quantityError, quantityRule } from '../core/quantityRules';
 import { cleanPicks, MAX_CART_BYTES, mergeLines, resolveLine, type Picks } from '../core/addons';
-import { parseCodes, pickDiscounts, claimIpSlot, placeOrder, subscriptionSavings } from '../core/placeOrder';
+import { belowMinimum, NO_PLANS, parseCodes, pickDiscounts, claimIpSlot, placeOrder, subscriptionSavings } from '../core/placeOrder';
 import { chosenPrice, getProducts, splitKey, STOCK_KEY_RE } from '../core/catalog';
 import { parseTipChoice, priceTip, tipSettings } from '../core/pwyw';
 import { capDiscounts } from '../core/discounts';
@@ -32,6 +34,8 @@ import { cleanHit, recordHit } from '../core/analytics';
 import { shippingZones } from '../lib/shipping';
 import { withLiveRates } from '../lib/parcels/rates';
 import { storeSearch } from './shop';
+import { addressesOf } from '../lib/companies';
+import { currentCatalog } from '../core/catalogView';
 import { readShopStock } from '../core/stock';
 import { getBtcRate } from '../lib/btcRate';
 import { shopData } from '../views/shop';
@@ -73,6 +77,8 @@ api.get('/me', async (c) => {
     email: cu.email,
     name: `${cu.first_name} ${cu.last_name}`.trim(),
     address: a ? { name: a.name, phone: a.phone, country: a.country, city: a.city, address: a.address, postalCode: a.postal_code } : null,
+    // The addresses of the company they buy for (lib/companies.ts), the default first.
+    companyAddresses: c.var.company ? (await addressesOf(c.env.DB, c.var.company.company.id)).map((x) => ({ label: x.label, name: x.name, phone: x.phone, country: x.country, city: x.city, address: x.address, postalCode: x.postal_code })) : [],
   });
 });
 
@@ -97,6 +103,7 @@ api.post('/orders', async (c) => {
     // Tests only: wrangler.test.toml raises the per-IP cap (one IP places every test order).
     ipLimitPerHour: localDevOrderIpLimit(c.env, c.req.url, c.req.header('host')),
     customer: c.var.customer ? { id: c.var.customer.id, verified: !!c.var.customer.email_verified_at } : null,
+    company: c.var.company?.company ?? null,
   });
   // The checkout this browser saved (Abandoned checkouts) is now an order.
   const token = c.req.header('x-bp-checkout');
@@ -168,7 +175,7 @@ api.post('/discounts/preview', async (c) => {
   try { body = await c.req.json(); } catch { return c.json({ error: 'invalid' }, 400); }
   type Sent = { slug: string; quantity: number; plan?: number; amount?: number; picks: Picks };
   const sent: Sent[] = Array.isArray(body?.lines) ? body.lines.slice(0, 20).flatMap((l: any) => {
-    if (!(typeof l?.slug === 'string' && STOCK_KEY_RE.test(l.slug) && Number.isInteger(l?.qty) && l.qty > 0 && l.qty <= 200)) return [];
+    if (!(typeof l?.slug === 'string' && STOCK_KEY_RE.test(l.slug) && Number.isInteger(l?.qty) && l.qty > 0 && l.qty <= MAX_ORDER_QTY)) return [];
     const out: Sent = { slug: l.slug, quantity: l.qty, picks: cleanPicks(l.addons) ?? {} };
     if (Number.isInteger(l?.plan) && l.plan > 0) out.plan = l.plan;
     // Pay what you want: the amount is checked against the product below, exactly as at checkout.
@@ -202,6 +209,10 @@ api.post('/discounts/preview', async (c) => {
     if (!p) return [];
     const extras = resolveLine(p, l.quantity, l.addons);
     if (!extras.ok) return [{ slug: l.slug, addon: extras.addon, message: extras.error }];
+    // Checkout refuses it too (core/placeOrder.ts); shop.js words it from the rule, in the buyer's language.
+    if (l.plan != null && currentCatalog()) return [{ slug: l.slug, message: NO_PLANS }];
+    const rule = quantityRule(p);
+    if (!fitsRule(rule, l.quantity)) return [{ slug: l.slug, rule, message: quantityError(rule, l.quantity) }];
     if (!p.pwyw && l.amount === undefined) return [];
     if (p.pwyw && l.amount === undefined) return [{ slug: l.slug, message: 'Enter the amount you want to pay.' }];
     const priced = chosenPrice(p, l.slug, l.amount);
@@ -238,6 +249,7 @@ api.post('/discounts/preview', async (c) => {
     ...(subs.cents > 0 ? [{ id: null, title: '', code: null, amountCents: subs.cents, freeShipping: false }] : []),
     ...amounts.map((a) => ({ id: a.discount.id, title: a.discount.title, code: a.discount.code, amountCents: a.amountCents, freeShipping: false })),
   ], r.discountCents);
+  const minOrderCents = belowMinimum(picked.goodsCents);
   // Codes the cart keeps: those applied, and a free-shipping code waiting for the shipping price.
   const kept = codes.filter((code) => r.waiting.includes(code) || r.applied.some((a) => a.discount.code === code));
   const codeError = r.codeErrors[0]?.message ?? null;
@@ -260,7 +272,7 @@ api.post('/discounts/preview', async (c) => {
   // contain it (grand total unchanged); exclusive prices have it added on top. A confirmed business in another EU
   // country pays neither (lib/taxQuote.ts).
   const quoted = await quoteTax(c.env.DB, eidx, c.var.settings, {
-    country, ip: requestIp(c.req.raw), vatId: body?.business?.vatId, lineCents: r.lineCents, lineSlugs: r.lineSlugs, lineBreaks: r.lineBreaks, lineExtras: r.lineExtras, discountCents: r.discountCents,
+    country, ip: requestIp(c.req.raw), vatId: c.var.company ? c.var.company.company.vatId : body?.business?.vatId, lineCents: r.lineCents, lineSlugs: r.lineSlugs, lineBreaks: r.lineBreaks, lineExtras: r.lineExtras, discountCents: r.discountCents,
     rates: shipping?.rates ?? [], selected: shipping?.selected ?? null,
   });
   if (shipping) shipping = { ...shipping, rates: quoted.rates };
@@ -285,14 +297,18 @@ api.post('/discounts/preview', async (c) => {
   const parts = planTender(balances, deposit !== null && body?.payDeposit === true ? deposit : grandTotalCents);
   const giftCents = parts.find((p) => p.account !== 'credit')?.cents ?? 0;
   const creditCents = parts.find((p) => p.account === 'credit')?.cents ?? 0;
+  // A company with payment terms: may this order be paid later? Checked again when it is placed.
+  const co = c.var.company?.company;
+  const terms = co && co.termsDays !== null ? termsOffer(co, await owedBy(c.env.DB, co.id), grandTotalCents, !lineErrors.length && termsItems(products, lines)) : null;
   return c.json({
-    shipping, shippingCents, digitalOnly,
+    shipping, shippingCents, digitalOnly, ...(terms ? { terms } : {}),
     ...(buysGiftCard && (body?.useCredit === true || (typeof body?.giftCard === 'string' && body.giftCard.trim())) ? { balanceError: true } : {}),
     grandTotalCents,
     ...(giftCents + creditCents > 0 ? { giftCents, creditCents, dueCents: (deposit !== null && body?.payDeposit === true ? deposit : grandTotalCents) - giftCents - creditCents } : {}),
     ...(deposit !== null ? { deposit: { nowCents: deposit, laterCents: grandTotalCents - deposit } } : {}),
     ...(giftError ? { giftError } : {}),
     subtotalCents: r.subtotalCents, discountCents: r.discountCents, totalCents: goodsTotalCents,
+    ...(minOrderCents ? { minOrderCents } : {}),
     tipCents, tipError: tipped.ok ? null : tipped.error, lineErrors,
     tax: quoted.tax, ...(quoted.business ? { business: quoted.business } : {}),
     subscriptionCents: subs.cents, subscriptionError: subs.bad ? 'A subscription option in your cart isn’t available any more.' : null,

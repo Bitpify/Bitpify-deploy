@@ -13,13 +13,13 @@ import type { Admin } from '../types';
 
 export const PERMISSIONS = [
   ['orders', 'Orders', "View, invoice, ship, edit and print orders. Shows buyers' names and addresses."],
-  ['customers', 'Customers', 'Customer accounts, staff notes, password resets and sign-outs.'],
+  ['customers', 'Customers', 'Customer accounts and companies, staff notes, password resets and sign-outs.'],
   ['pos', 'Point of sale', "Sell at the counter and see today's counter sales. Nothing else: no other orders, customers or settings."],
   ['credit', 'Store credit and gift cards', "Remove a customer's store credit (needs Customers too; only the owner adds it), and disable, void or re-send gift cards."],
   ['export', 'Export customer data', 'Download orders, customers or subscribers as CSV, for the areas above they can open.'],
   ['products', 'Products and stock', 'Products, variants, photos, stock and collections.'],
   ['cost', 'Cost per item', 'See and edit what products cost you, and the margin. Also controls that column in CSV export and import.'],
-  ['discounts', 'Discounts', 'Discount codes and automatic discounts.'],
+  ['discounts', 'Discounts', 'Discount codes, automatic discounts, price rules and company catalogs.'],
   ['content', 'Pages, blog and policies', 'Write and publish pages, blog posts and store policies.'],
   ['theme', 'Theme', 'The theme editor. Custom CSS stays with the owner.'],
   ['shipping', 'Shipping', 'Shipping zones and rates.'],
@@ -107,9 +107,9 @@ export function required(path: string): null | Permission[] | 'owner' {
   if (under('/subscriptions')) return ['orders'];
   if (p === '/customers/credit') return ['customers', 'credit'];
   if (under('/gift-cards')) return ['credit'];
-  if (under('/customers')) return ['customers'];
+  if (under('/customers') || under('/companies')) return ['customers'];
   if (under('/products') || under('/stock') || under('/collections')) return ['products'];
-  if (under('/discounts')) return ['discounts'];
+  if (under('/discounts') || under('/catalogs')) return ['discounts'];
   if (under('/pages') || under('/blog') || under('/content') || under('/redirects') || under('/settings/policies')) return ['content'];
   if (under('/theme')) return ['theme'];
   if (under('/settings/shipping')) return ['shipping'];

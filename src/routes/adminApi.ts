@@ -12,6 +12,7 @@
 import { balanceCents, fullValue } from '../core/deposits';
 import { addonsJson, orderAddons, parseAddons } from '../core/addons';
 import { publishAtFor, scheduleError } from '../core/schedule';
+import { quantityText, settingError, type QuantitySetting } from '../core/quantityRules';
 import { Hono, type Context } from 'hono';
 import type { AppEnv } from '../types';
 import { CURRENCY, getProduct, loadProducts, MAX_VARIANTS, purchaseKeys, SLUG_RE, splitKey, STOCK_KEY_RE, PRODUCT_STATUSES, type Product, type ProductStatus } from '../core/catalog';
@@ -169,6 +170,10 @@ function productJson(p: Product, custom: Record<string, string>, defs: readonly 
     pay_what_you_want: !!p.pwyw, barcode: p.barcode, vendor: p.vendor, product_type: p.productType, tags: p.tags,
     options: p.options.map((o) => o.name),
     preorder_note: p.preorderNote || null, deposit_percent: p.depositPct || null,
+    // How many a buyer can order at once; max_quantity null: the shop's own limit.
+    min_quantity: p.minQty, case_size: p.qtyStep, max_quantity: p.maxQty,
+    // Only companies with it in their catalog see it.
+    company_only: p.companyOnly,
     // Read only here; set up in the admin. Prices are in the product's own price unit.
     addons: parseAddons(p.addonsRaw).map(({ id, kind, name, required, price, max, choices }) => ({ id, kind, name, required, ...(kind === 'choice' ? { choices } : { price }), ...(kind === 'text' ? { max_length: max } : {}) })),
     variants: p.variants.map((v) => ({ id: v.id, key: v.key, title: v.title, sku: v.sku, barcode: v.barcode, ...prices(v.priceCents, v.priceSats, v.compareAtCents, v.compareAtSats) })),
@@ -197,7 +202,7 @@ api.get('/products/:slug', need('products:read'), async (c) => {
   return c.json({ product: productJson(p, await fieldValuesOf(c.env.DB, 'product', p.slug), await loadFieldDefs(c.env.DB, 'product')) });
 });
 
-const PRODUCT_KEYS = ['name', 'description', 'status', 'publish_at', 'price_cents', 'compare_at_price_cents', 'custom_fields', 'variants', 'if_updated_at'];
+const PRODUCT_KEYS = ['name', 'description', 'status', 'publish_at', 'price_cents', 'compare_at_price_cents', 'min_quantity', 'case_size', 'max_quantity', 'company_only', 'custom_fields', 'variants', 'if_updated_at'];
 const VARIANT_KEYS = ['id', 'price_cents', 'compare_at_price_cents', 'sku', 'barcode'];
 const isPrice = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= MAX_PRICE_CENTS;
 const oneLine = (v: string) => v.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
@@ -248,6 +253,19 @@ function planProduct(p: Product, body: Record<string, unknown>, defs: readonly F
   if (goesLive !== (p.publishAt ?? null)) { sets.push(['publish_at', goesLive]); changes.push(`publish_at ${p.publishAt ? new Date(p.publishAt).toISOString() : null} → ${goesLive ? new Date(goesLive).toISOString() : null}`); }
   // A date that has passed but is not written down yet (core/catalog.ts publishDueProducts) must not outlive a new status.
   else if (has(body, 'status') && sets.some(([k]) => k === 'status')) sets.push(['publish_at', goesLive]);
+
+  if (has(body, 'company_only')) {
+    if (typeof body.company_only !== 'boolean') return bad('company_only is true or false.');
+    if (body.company_only !== p.companyOnly) { sets.push(['company_only', body.company_only ? 1 : 0]); changes.push(body.company_only ? 'for companies only' : 'for everyone'); }
+  }
+  // How many a buyer can order at once (core/quantityRules.ts). null puts one back to its default.
+  if (has(body, 'min_quantity') || has(body, 'case_size') || has(body, 'max_quantity')) {
+    const given = (k: string, now: number | null, none: number | null) => (!has(body, k) ? now : body[k] === null ? none : typeof body[k] === 'number' ? (body[k] as number) : NaN);
+    const q: QuantitySetting = { minQty: given('min_quantity', p.minQty, 1)!, qtyStep: given('case_size', p.qtyStep, 1)!, maxQty: given('max_quantity', p.maxQty, null) };
+    const wrong = settingError(q, p);
+    if (wrong) return bad(wrong);
+    if (quantityText(q) !== quantityText(p)) { sets.push(['min_qty', q.minQty], ['qty_step', q.qtyStep], ['max_qty', q.maxQty]); changes.push(`quantity ${quantityText(p)} → ${quantityText(q)}`); }
+  }
 
   const btc = p.priceUnit === 'btc';
   /** The two price columns of the product or of one variant: the new pair must still make sense together. */
@@ -444,16 +462,16 @@ api.patch('/inventory/:key', need('inventory:write'), async (c) => {
 
 // ── Orders (read only) ───────────────────────────────────────────────────
 // Named columns only. Buyer name, email, address, phone, note, tracking and receipt data are never selected.
-const ORDER_SQL = `SELECT o.id, o.status, o.currency, o.total_cents, o.subtotal_cents, o.discount_cents, COALESCE(o.tip_cents, 0) AS tip_cents, o.tender_cents,
+const ORDER_SQL = `SELECT o.id, o.status, o.company_id, o.currency, o.total_cents, o.subtotal_cents, o.discount_cents, COALESCE(o.tip_cents, 0) AS tip_cents, o.tender_cents,
     o.vat_cents, o.vat_rate_bps, o.vat_mode, o.vat_reverse, o.vat_relief_cents, o.vat_bands, COALESCE(o.shipping_kind, 'ship') AS shipping_kind, o.buyer_country, o.created_at, o.updated_at,
-    m.shipping_cents, m.invoice_total_cents, o.deposit_cents, o.balance_open, o.shipping_quote_cents
-  FROM orders o LEFT JOIN cms_order_meta m ON m.order_id = o.id`;
+    m.shipping_cents, m.invoice_total_cents, o.deposit_cents, o.balance_open, o.shipping_quote_cents, o.terms_days, o.owed_less_cents, o.po_number, b.due_at
+  FROM orders o LEFT JOIN cms_order_meta m ON m.order_id = o.id LEFT JOIN order_balances b ON b.order_id = o.id`;
 const ORDER_STATUSES = ['reserved', 'awaiting_payment', 'paid', 'shipped', 'cancelled', 'expired'];
 
 type OrderRow = {
-  id: string; status: string; currency: string; total_cents: number; subtotal_cents: number | null; discount_cents: number | null; tip_cents: number; tender_cents: number | null;
+  id: string; status: string; company_id: string | null; currency: string; total_cents: number; subtotal_cents: number | null; discount_cents: number | null; tip_cents: number; tender_cents: number | null;
   vat_cents: number | null; vat_rate_bps: number | null; vat_mode: string | null; vat_reverse: number; vat_relief_cents: number; vat_bands: string | null; shipping_kind: string; buyer_country: string | null; created_at: string; updated_at: string;
-  shipping_cents: number | null; invoice_total_cents: number | null; deposit_cents: number | null; balance_open: number; shipping_quote_cents: number | null;
+  shipping_cents: number | null; invoice_total_cents: number | null; deposit_cents: number | null; balance_open: number; shipping_quote_cents: number | null; terms_days: number | null; owed_less_cents: number; po_number: string | null; due_at: number | null;
 };
 type LineRow = { order_id: string; slug: string; quantity: number; unit_price_cents: number; line_cents: number; addon_cents: number; variant_title: string | null; sku: string | null; backorder_qty: number; backorder_date: string | null };
 
@@ -486,10 +504,13 @@ async function orderJson(db: D1Database, rows: OrderRow[]) {
     vat_rates: parseBands(o.vat_bands)?.map((b) => ({ rate_bps: b.rate, net_cents: b.net, vat_cents: b.vat })) ?? null,
     // What the buyer pays in all (as lib/orders.ts invoiceTotal), and the part of it paid from a balance.
     // On an order paid in two, all of it; what is still to pay is below.
-    amount_total_cents: o.deposit_cents != null && o.balance_open ? fullValue(o) : o.invoice_total_cents != null ? o.invoice_total_cents + (o.tender_cents ?? 0) : o.total_cents + (o.shipping_cents ?? 0),
+    amount_total_cents: (o.deposit_cents != null || o.terms_days != null) && o.balance_open ? fullValue(o) : o.invoice_total_cents != null ? o.invoice_total_cents + (o.tender_cents ?? 0) : o.total_cents + (o.shipping_cents ?? 0),
     tender_cents: o.tender_cents ?? 0,
     ...(o.deposit_cents != null ? { deposit_cents: o.deposit_cents, balance_due_cents: balanceCents(o) } : {}),
-    country: o.buyer_country, created_at: o.created_at, updated_at: o.updated_at,
+    // On payment terms: it ships before it is paid. balance_due_cents is 0 once it is.
+    ...(o.terms_days != null ? { terms_days: o.terms_days, balance_due_cents: balanceCents(o), due_at: o.due_at ? new Date(o.due_at).toISOString() : null, taken_off_cents: o.owed_less_cents } : {}),
+    ...(o.po_number ? { po_number: o.po_number } : {}),
+    company_id: o.company_id, country: o.buyer_country, created_at: o.created_at, updated_at: o.updated_at,
     items: results.filter((l) => l.order_id === o.id).map((l) => ({
       key: l.slug, sku: l.sku, title: l.variant_title, quantity: l.quantity, unit_price_cents: l.unit_price_cents, line_cents: l.line_cents,
       ...(l.backorder_qty ? { backorder_quantity: l.backorder_qty, backorder_date: l.backorder_date } : {}),

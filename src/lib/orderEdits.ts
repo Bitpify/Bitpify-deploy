@@ -13,6 +13,7 @@
  * "Paid" stays what the buyer actually paid (lib/orders.ts invoiceTotal), so every refund limit holds as before; the
  * order's new worth is kept beside it (orderValue).
  */
+import { MAX_ORDER_QTY } from '../core/quantityRules.ts';
 import { addonGuard, needsAddons, resolveLine, type LineAddons, type OrderAddons, type Picks, type ResolvedAddons } from '../core/addons';
 import { getProducts, splitKey, CURRENCY } from '../core/catalog';
 import { fillStatement } from '../core/backorders';
@@ -39,7 +40,7 @@ import { money } from './util';
 
 /** The smallest difference that can be invoiced (a few cents cannot be sent on chain). */
 export const MIN_CHANGE_DUE_CENTS = 100;
-const MAX_QTY = 200;
+const MAX_QTY = MAX_ORDER_QTY;
 /** A change with no invoice saved after this was interrupted: it is dropped and its stock goes back. */
 const ORPHAN_MS = 10 * 60_000;
 
@@ -99,6 +100,7 @@ export async function changeBlocked(db: D1Database, o: OrderView): Promise<strin
   if (o.pii_erased_at) return 'The buyer’s details were erased.';
   if (o.flag === 'needs_attention' || (o.issue && !o.issue_resolved_at)) return 'This order’s payment needs attention first.';
   if (o.currency !== CURRENCY) return `This order is in ${o.currency}, not the shop currency.`;
+  if (o.terms_days != null) return 'The items of an order on payment terms can’t be changed here. Take something off what is owed, or cancel it and make a new order.';
   if (o.invoice_total_cents == null) return 'This order was marked as paid without an invoice, so the shop doesn’t know what was paid. Make a new order for extra items, or refund outside the shop.';
   // Orders don't record which line a discount came off, so a share of it can't be given back or kept correctly.
   if ((o.discount_cents ?? 0) > 0) return 'This order has a discount, so its items can’t be changed here. Cancel it and make a new order, or exchange items after it ships.';

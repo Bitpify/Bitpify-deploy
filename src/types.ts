@@ -242,13 +242,21 @@ export interface OrderMeta {
 export type OrderView = SiteOrder & { [K in Exclude<keyof OrderMeta, 'order_id'>]: OrderMeta[K] | null } & {
   /** epoch ms of orders.created_at, for sorting/formatting */
   created_ms: number;
+  /** The company it was placed for (lib/companies.ts). */
+  company_id: string | null;
   /** Paid in two (core/deposits.ts): what the first payment is for, and 1 until the rest is paid. Null, 0: paid at once. */
   deposit_cents?: number | null;
   balance_open?: number;
+  /** On payment terms (core/terms.ts): the days it has, what staff took off the amount owed, and the buyer's own reference. */
+  terms_days?: number | null;
+  owed_less_cents?: number;
+  po_number?: string | null;
   deposit_paid_at?: number | null;
   balance_requested_at?: number | null;
   balance_due_at?: number | null;
   balance_paid_at?: number | null;
+  /** The invoice that paid the rest, or an order on payment terms. */
+  balance_invoice_id?: string | null;
   /** Parcels shipped so far (order_shipments), for the "Partly shipped" badge. */
   parcels?: number;
   /** Comma-joined staff tags (order_tags). */
@@ -323,6 +331,9 @@ export type AppVars = {
   /** Admin session: when the password was last confirmed (0 = never). See lib/auth.ts confirmedRecently. */
   confirmedAt?: number;
   customer: Customer | null;
+  /** The company the signed-in customer buys for (lib/companies.ts), and, on account pages, invitations waiting for them. */
+  company: import('./lib/companies').Membership | null;
+  companyInvites?: import('./lib/companies').Invite[];
   admin: Admin | null;
   settings: Settings;
   flash: import('./lib/auth').Flash | null;
