@@ -17,6 +17,8 @@
  * Everything extra (shipping quote, BTCPay invoice, tracking, flags) is in
  * cms_order_meta.
  */
+import { namesIn } from '../core/lineText';
+import { isLang } from '../i18n/index';
 import { eidx, openOrder, sealOrderPii } from './pii';
 import type { Env, Flag, Issue, OrderLine, OrderView, Settings } from '../types';
 import { getInvoice, getPaymentTxids, type Invoice } from './btcpay';
@@ -30,6 +32,7 @@ import { fillStatement } from '../core/backorders';
 import { forOrder, orderDone } from '../core/locations';
 import { restockOrder } from '../core/stock';
 import { orderComponents } from '../core/bundles';
+import { addonsOfOrder } from './addons';
 import { appOfShop } from './paymentApp';
 import { orderTax, stampedTerms, taxLinesOf, taxTermsFor } from '../core/orderTax';
 import { IMAGE_REF_RE, keySlugSql, splitKey } from '../core/catalog';
@@ -43,6 +46,8 @@ import { dropFilesOfOrder } from './parcels/files';
 import { emailReceipt, handOver } from './posPaid';
 // The cycle (orderEdits imports this file) is safe: only called inside a request.
 import { applyChangeInvoice, changeByInvoice, pendingChange } from './orderEdits';
+import { applyBalanceInvoice, balanceInvoice, balanceMoving, onDepositPaid } from './balances';
+import { fullValue } from '../core/deposits';
 
 const META_COLS = `m.source, m.shipping_cents, m.invoice_total_cents, m.btcpay_invoice_id, m.checkout_link, m.invoice_status,
   m.invoice_additional, m.invoice_hold, m.invoice_checked_at, COALESCE(m.invoice_attempts, 0) AS invoice_attempts, m.invoice_next_at, m.stock_release_at, m.invoice_invalidate_id,
@@ -52,10 +57,10 @@ const META_COLS = `m.source, m.shipping_cents, m.invoice_total_cents, m.btcpay_i
   COALESCE(m.tracking_status, '') AS tracking_status, COALESCE(m.tracking_code, '') AS tracking_code, m.tracking_checked_at,
   m.shipped_at, m.delivered_at, m.pii_erased_at, m.shipping_erased_at, (SELECT e.value_cents FROM order_edits e WHERE e.order_id = o.id AND e.status = 'applied' ORDER BY e.rowid DESC LIMIT 1) AS edited_value_cents, m.customer_id, COALESCE(m.preorder_note, '') AS preorder_note, (SELECT COALESCE(SUM(b.backorder_qty), 0) FROM order_lines b WHERE b.order_id = o.id) AS backorder_units, COALESCE(m.delivery, '') AS delivery, COALESCE(m.payment_txids, '') AS payment_txids`;
 
-export const ORDER_SELECT = `SELECT o.id, o.status, o.currency, o.total_cents, o.subtotal_cents, o.discount_cents, o.discount_title, o.discount_lines, o.free_shipping, o.shipping_rate, o.shipping_quote_cents, o.vat_rate_bps, o.vat_cents, o.vat_mode, o.vat_country, o.vat_std_bps, o.vat_reverse, o.vat_relief_cents, o.vat_bands, o.vat_check, COALESCE(o.shipping_kind, 'ship') AS shipping_kind, o.shipping_rate_id, COALESCE(o.tip_cents, 0) AS tip_cents, o.tip_max_pct, o.tender_cents, o.buyer_name, o.buyer_email, o.buyer_country,
+export const ORDER_SELECT = `SELECT o.id, o.status, o.currency, o.total_cents, o.subtotal_cents, o.discount_cents, o.discount_title, o.discount_lines, o.free_shipping, o.shipping_rate, o.shipping_quote_cents, o.vat_rate_bps, o.vat_cents, o.vat_mode, o.vat_country, o.vat_std_bps, o.vat_reverse, o.vat_relief_cents, o.vat_bands, o.vat_check, COALESCE(o.shipping_kind, 'ship') AS shipping_kind, o.shipping_rate_id, COALESCE(o.tip_cents, 0) AS tip_cents, o.tip_max_pct, o.tender_cents, o.deposit_cents, o.balance_open, ob.deposit_paid_at, ob.requested_at AS balance_requested_at, ob.due_at AS balance_due_at, ob.paid_at AS balance_paid_at, o.buyer_name, o.buyer_email, o.buyer_country,
   o.buyer_address, o.buyer_city, o.buyer_postal_code, o.buyer_phone, o.buyer_note, o.buyer_pii, o.buyer_email_idx, o.ack_optional, o.invoice_sent_at, o.lang, o.channel,
   o.created_at, o.updated_at, CAST(strftime('%s', o.created_at) AS INTEGER) * 1000 AS created_ms, (SELECT COUNT(*) FROM order_shipments sh WHERE sh.order_id = o.id) AS parcels, (SELECT group_concat(tag, ',') FROM (SELECT tag FROM order_tags WHERE order_id = o.id ORDER BY tag)) AS tag_list, ${META_COLS}
-  FROM orders o LEFT JOIN cms_order_meta m ON m.order_id = o.id`;
+  FROM orders o LEFT JOIN cms_order_meta m ON m.order_id = o.id LEFT JOIN order_balances ob ON ob.order_id = o.id`;
 
 /** One order with buyer fields opened (lib/pii.ts). */
 export async function getOrder(db: D1Database, id: string): Promise<OrderView | null> {
@@ -64,14 +69,14 @@ export async function getOrder(db: D1Database, id: string): Promise<OrderView | 
 
 export async function getLines(db: D1Database, id: string): Promise<OrderLine[]> {
   const { results } = await db
-    .prepare(`SELECT l.slug, l.quantity, l.unit_price_cents, l.line_cents, l.variant_title, l.chosen_amount, l.chosen_unit, l.chosen_min, l.chosen_max, l.gift_card, l.break_cents, l.vat_rate_bps, l.vat_cents, l.backorder_qty, l.backorder_owed, l.backorder_date, p.name AS pname, p.images AS pimages, p.weight_g AS pweight, p.kind AS pkind, v.image AS vimage, v.sku AS vsku
+    .prepare(`SELECT l.slug, l.quantity, l.unit_price_cents, l.line_cents, l.variant_title, l.chosen_amount, l.chosen_unit, l.chosen_min, l.chosen_max, l.gift_card, l.break_cents, l.addon_cents, l.vat_rate_bps, l.vat_cents, l.backorder_qty, l.backorder_owed, l.backorder_date, (SELECT lang FROM orders WHERE id = l.order_id) AS olang, (SELECT value FROM cms_settings WHERE key = 'machine_translation_approval') AS strict, p.name AS pname, p.images AS pimages, p.weight_g AS pweight, p.kind AS pkind, v.image AS vimage, v.sku AS vsku
               FROM order_lines l
               LEFT JOIN products p ON p.slug = ${keySlugSql('l.slug')}
               LEFT JOIN product_variants v ON instr(l.slug, ':') > 0 AND v.product_slug = p.slug AND v.id = substr(l.slug, instr(l.slug, ':') + 1)
               WHERE l.order_id = ? ORDER BY l.slug`)
     .bind(id)
-    .all<Omit<OrderLine, 'name' | 'image' | 'weightG' | 'digital' | 'giftCard'> & { gift_card: number; pname: string | null; pimages: string | null; pweight: number | null; pkind: string | null; vimage: string | null; vsku: string | null }>();
-  const components = await orderComponents(db, id);
+    .all<Omit<OrderLine, 'name' | 'image' | 'weightG' | 'digital' | 'giftCard'> & { gift_card: number; olang: string | null; strict: string | null; pname: string | null; pimages: string | null; pweight: number | null; pkind: string | null; vimage: string | null; vsku: string | null }>();
+  const [components, addons] = await Promise.all([orderComponents(db, id), addonsOfOrder(db, id)]);
   // A bundle without a weight of its own weighs what its items weigh.
   const itemWeights = new Map(components.size
     ? (await db.prepare(
@@ -79,26 +84,32 @@ export async function getLines(db: D1Database, id: string): Promise<OrderLine[]>
            JOIN products p ON p.slug = ${keySlugSql('c.slug')} WHERE c.order_id = ?1 GROUP BY c.line_slug`,
       ).bind(id).all<{ slug: string; g: number | null }>()).results.map((x) => [x.slug, x.g])
     : []);
-  return results.map(({ pname, pimages, pweight, pkind, vimage, vsku, gift_card, ...l }) => {
+  const lines = results.map(({ pname, pimages, pweight, pkind, vimage, vsku, gift_card, olang: _l, strict: _s, ...l }): OrderLine => {
     let image: string | null = vimage && IMAGE_REF_RE.test(vimage) ? vimage : null;
     if (!image) try { const first = JSON.parse(pimages ?? '[]')[0]; image = typeof first === 'string' && IMAGE_REF_RE.test(first) ? first : null; } catch { /* none */ }
     const base = pname ?? splitKey(l.slug).slug;
     const digital = pkind === 'digital';
-    const contents = components.get(l.slug);
-    return { ...l, ...(contents ? { components: contents } : {}), weightG: digital ? null : pweight ?? itemWeights.get(l.slug) ?? null, digital, giftCard: gift_card === 1, sku: vsku ?? '', name: l.variant_title ? `${base} — ${l.variant_title}` : base, image };
+    const contents = components.get(l.slug), extras = addons.get(l.slug);
+    return { ...l, ...(contents ? { components: contents } : {}), ...(extras ? { addons: extras } : {}), weightG: digital ? null : pweight ?? itemWeights.get(l.slug) ?? null, digital, giftCard: gift_card === 1, sku: vsku ?? '', name: l.variant_title ? `${base} — ${l.variant_title}` : base, image };
   });
+  // The names in the language the order was placed in, for the emails the buyer gets (lib/mail.ts).
+  const lang = results[0]?.olang;
+  if (isLang(lang)) (await namesIn(db, lines, lang, results[0].strict === '1')).forEach((n, i) => { lines[i].inLang = { lang, ...n }; });
+  return lines;
 }
 
 /**
  * What the buyer pays: items + quoted shipping (once quoted), by Bitcoin and from a balance together.
  * The invoice (cms_order_meta.invoice_total_cents) is only for what the balance does not cover.
  */
-export const invoiceTotal = (o: OrderView) => (o.invoice_total_cents != null ? o.invoice_total_cents + (o.tender_cents ?? 0) : o.total_cents + (o.shipping_cents ?? 0));
+export const invoiceTotal = (o: OrderView) => (o.invoice_total_cents != null ? o.invoice_total_cents + (o.tender_cents ?? 0)
+  // Paid in two: the first payment, until the rest is added to it (lib/balances.ts).
+  : o.deposit_cents != null && o.balance_open ? o.deposit_cents : o.total_cents + (o.shipping_cents ?? 0));
 /**
  * What the order is worth. Differs from invoiceTotal (what was paid) only after a paid order's items were changed to
- * cost less (lib/orderEdits.ts): the difference is owed to the buyer.
+ * cost less (lib/orderEdits.ts): the difference is owed to the buyer. And on an order paid in two, until the rest is paid.
  */
-export const orderValue = (o: OrderView) => o.edited_value_cents ?? invoiceTotal(o);
+export const orderValue = (o: OrderView) => o.edited_value_cents ?? (o.deposit_cents != null && o.balance_open ? fullValue(o) : invoiceTotal(o));
 /** The part of it paid (or still to pay) in Bitcoin. */
 export const bitcoinDue = (o: OrderView) => Math.max(0, invoiceTotal(o) - (o.tender_cents ?? 0));
 
@@ -127,7 +138,7 @@ export function canSendInvoice(o: Pick<OrderView, 'status' | 'flag' | 'stock_rel
 /** The payment app is holding the invoice for the owner's decision, and has not decided yet. */
 export const awaitingApproval = (o: Partial<Pick<OrderView, 'invoice_hold' | 'invoice_status'>>) => o.invoice_hold === 'pending' && o.invoice_status === 'New';
 
-export function paymentBadge(o: Pick<OrderView, 'status' | 'flag'> & Partial<Pick<OrderView, 'invoice_hold' | 'invoice_status'>>): Badge {
+export function paymentBadge(o: Pick<OrderView, 'status' | 'flag'> & Partial<Pick<OrderView, 'invoice_hold' | 'invoice_status' | 'balance_open'>>): Badge {
   if (o.flag === 'needs_attention') return ['Needs attention', 'b-bad'];
   if (o.status === 'awaiting_payment' && awaitingApproval(o)) return ['Awaiting approval', 'b-warn'];
   switch (o.status) {
@@ -137,6 +148,8 @@ export function paymentBadge(o: Pick<OrderView, 'status' | 'flag'> & Partial<Pic
       if (o.flag === 'invoice_expired') return ['Invoice expired', 'b-bad'];
       return ['Invoice sent', 'b-warn'];
     case 'paid':
+      if (o.balance_open) return ['Deposit paid', 'b-warn'];
+      return ['Paid', 'b-ok'];
     case 'shipped': return ['Paid', 'b-ok'];
     case 'cancelled': return ['Cancelled', ''];
     case 'expired': return ['Expired', ''];
@@ -147,8 +160,9 @@ export function paymentBadge(o: Pick<OrderView, 'status' | 'flag'> & Partial<Pic
  * Pickup orders reuse the fulfilment states: paid = to prepare, shipped without a delivery = ready for pickup,
  * delivered = picked up. No new status, so retention, reports and webhooks treat them like any other order.
  */
-export function fulfillmentBadge(o: Pick<OrderView, 'status' | 'delivered_at'> & { parcels?: number; shipping_kind?: string | null; channel?: string | null }): Badge | null {
+export function fulfillmentBadge(o: Pick<OrderView, 'status' | 'delivered_at'> & { balance_open?: number; parcels?: number; shipping_kind?: string | null; channel?: string | null }): Badge | null {
   if (o.channel === 'pos' && o.status === 'shipped') return ['Handed over', 'b-ok'];
+  if (o.status === 'paid' && o.balance_open) return ['Balance due', 'b-warn'];
   if (o.shipping_kind === 'pickup') {
     if (o.status === 'paid') return ['Preparing for pickup', 'b-warn'];
     if (o.status === 'shipped') return o.delivered_at ? ['Picked up', 'b-ok'] : ['Ready for pickup', 'b-info'];
@@ -323,6 +337,8 @@ async function onInvoiceApproved(env: Env, s: Settings, o: OrderView, rec: Issue
     const fine = approved !== null
       && String(inv.currency).toUpperCase() === rec.currency.toUpperCase()
       && typeof asked === 'string' && invoiceAmountMatches(rec, { amount: asked, currency: inv.currency })
+      // A deposit is a share of the goods: another amount for it can't be told apart from shipping, so a person looks.
+      && o.deposit_cents == null
       && approved >= o.total_cents - tender && approved <= rec.amount_cents * APPROVED_AMOUNT_MAX_FACTOR;
     if (!fine) {
       const what = `${String(inv.amount).slice(0, 24)} ${String(inv.currency).slice(0, 8)}`;
@@ -388,6 +404,12 @@ export async function applyInvoice(env: Env, s: Settings, o: OrderView, inv: Inv
   // can move it. Anything else that names the order (BTCPay metadata is free
   // text: pay buttons, other plugins and the BTCPay UI can all set it) is
   // flagged when money arrives on it, and never counts as payment.
+  // The rest of an order paid in two has its own invoices, and its own path (lib/balances.ts).
+  const balance = await balanceInvoice(env.DB, inv.id);
+  if (balance) {
+    await applyBalanceInvoice(env, s, balance, inv);
+    return (await getOrder(env.DB, balance.order_id))!;
+  }
   // The invoice for the difference of a changed paid order has its own path: it never moves the order's status.
   const change = await changeByInvoice(env.DB, inv.id);
   if (change) {
@@ -494,15 +516,19 @@ export async function markPaid(env: Env, s: Settings, o: OrderView, note = '', a
     "UPDATE orders SET status = 'paid', updated_at = ? WHERE id = ? AND status IN ('awaiting_payment','reserved')",
   ).bind(iso, o.id).run();
   if (!res.meta.changes) return (await getOrder(env.DB, o.id))!;
-  await updateMeta(env.DB, o.id, { paid_at: now(), flag: '', flag_note: '', stock_release_at: null });
+  // Only the deposit: the order is a sale, and its goods are released, when the rest is paid (lib/balances.ts).
+  const part = !!o.balance_open;
+  await updateMeta(env.DB, o.id, { ...(part ? {} : { paid_at: now() }), flag: '', flag_note: '', stock_release_at: null });
+  if (part) await env.DB.prepare('UPDATE order_balances SET deposit_paid_at = ?2 WHERE order_id = ?1').bind(o.id, now()).run();
   // An order a balance covers in full has no invoice: nothing was confirmed by a payment app.
   const covered = !author && !o.btcpay_invoice_id && (o.tender_cents ?? 0) > 0;
-  await addEvent(env.DB, o.id, 'payment', `${author ? `Marked as paid by ${author}` : covered ? 'Paid in full from the balance; no Bitcoin invoice' : 'Payment confirmed by the payment app'}${note ? ` (${note})` : ''}`, author);
+  await addEvent(env.DB, o.id, 'payment', `${part ? 'Deposit: ' : ''}${author ? `Marked as paid by ${author}` : covered ? 'Paid in full from the balance; no Bitcoin invoice' : 'Payment confirmed by the payment app'}${note ? ` (${note})` : ''}`, author);
   // Best effort: the order is paid either way. Manual sales have no BTCPay invoice, so there is nothing to ask.
   if (!author && o.btcpay_invoice_id) {
     const txids = await getPaymentTxids(env, o.btcpay_invoice_id).catch((e) => { console.error('payment txids', o.id, e instanceof Error ? e.name : 'Error'); return [] as string[]; });
     if (txids.length) await updateMeta(env.DB, o.id, { payment_txids: txids.join(',') });
   }
+  if (part) return onDepositPaid(env, s, (await getOrder(env.DB, o.id))!);
   await onOrderPaid(env, o.id).catch((e) => console.error('subscription start', o.id, e instanceof Error ? e.name : 'Error'));
   const lines = await getLines(env.DB, o.id);
   // Digital products: downloads open, keys are assigned, and an order with nothing to ship is delivered now.
@@ -561,6 +587,8 @@ export async function closeOrder(env: Env, o: OrderView, to: 'cancelled' | 'expi
     return r.restored;
   }
   if (o.status === 'paid' && to === 'cancelled') {
+    // Its open invoice for the rest was voided first (lib/balances.ts stopBalance); one with money on it stops this.
+    if (o.balance_open && await balanceMoving(env.DB, o.id)) return false;
     // A change waiting for payment holds stock and money of its own: it is cancelled first.
     if (await pendingChange(env.DB, o.id)) return false;
     const iso = new Date().toISOString();
@@ -628,7 +656,7 @@ export async function erasePii(db: D1Database, orderId: string, author: string, 
     );
   }
   if (email) stmts.push(db.prepare("UPDATE cms_order_events SET message = replace(message, ?1, '[erased]') WHERE order_id = ?2").bind(email, orderId));
-  stmts.push(db.prepare("UPDATE return_requests SET note = '' WHERE order_id = ?1").bind(orderId), dropFilesOfOrder(db, orderId));
+  stmts.push(db.prepare("UPDATE return_requests SET note = '' WHERE order_id = ?1").bind(orderId), dropFilesOfOrder(db, orderId), ...(await eraseAddonTexts(db, orderId)));
   stmts.push(
     db.prepare(
       `UPDATE orders SET buyer_name = '[erased]', buyer_email = '[erased]', buyer_address = NULL, buyer_city = NULL,
@@ -648,6 +676,16 @@ export async function erasePii(db: D1Database, orderId: string, author: string, 
   await db.batch(stmts);
   await updateMeta(db, orderId, { pii_erased_at: t, payment_txids: '' });
   await addEvent(db, orderId, 'system', `Shipping details and email erased${reason ? ` (${reason})` : ''} by ${author}`, author);
+}
+
+/** What the buyer typed in add-ons goes with their details: on the order's lines, and in the changes made to them. */
+async function eraseAddonTexts(db: D1Database, orderId: string): Promise<D1PreparedStatement[]> {
+  const { results } = await db.prepare("SELECT id, lines FROM order_edits WHERE order_id = ?1 AND lines LIKE '%\"pii\":\"%'").bind(orderId).all<{ id: string; lines: string }>();
+  return [
+    db.prepare('UPDATE order_line_addons SET pii = NULL WHERE order_id = ?1 AND pii IS NOT NULL').bind(orderId),
+    ...(results ?? []).map((e) => db.prepare('UPDATE order_edits SET lines = ?2 WHERE id = ?1')
+      .bind(e.id, JSON.stringify(JSON.parse(e.lines), (k, v) => (k === 'pii' ? null : v)))),
+  ];
 }
 
 /**
@@ -677,7 +715,7 @@ export async function eraseShippingDetails(db: D1Database, orderId: string, auth
          buyer_note = NULL, pickup_code_idx = NULL, updated_at = ?1 WHERE id = ?2`,
     ).bind(new Date(t).toISOString(), orderId));
   }
-  stmts.push(db.prepare("UPDATE return_requests SET note = '' WHERE order_id = ?1").bind(orderId), dropFilesOfOrder(db, orderId));
+  stmts.push(db.prepare("UPDATE return_requests SET note = '' WHERE order_id = ?1").bind(orderId), dropFilesOfOrder(db, orderId), ...(await eraseAddonTexts(db, orderId)));
   await db.batch(stmts);
   await updateMeta(db, orderId, { shipping_erased_at: t });
   const kept = keepDays > 0 ? `; name and email kept ${keepDays} days so you can contact the buyer` : '';

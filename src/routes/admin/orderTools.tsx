@@ -2,6 +2,10 @@
 // Copyright (C) 2026 MrCryptHODL, trading as Bitpify.com, and the Bitpify contributors.
 
 /** @jsxImportSource hono/jsx */
+import { awaitsBalance, balanceCents } from '../../core/deposits';
+import { AddonDefs, AddonFields, LineQuantity, readPicks, readQuantity } from '../../views/addonForm';
+import { addonLines, addonNames, lineTotal } from '../../lib/addons';
+import { orderSealKeys } from '../../lib/pii';
 import { BITPIFY_FAVICON } from '../../views/brand';
 import { Hono } from 'hono';
 import type { Context } from 'hono';
@@ -15,8 +19,9 @@ import { formatRate } from '../../core/vat';
 import { orderTax, singleRate, stampedTerms, taxLinesOf } from '../../core/orderTax';
 import { reverseNote, vatRows } from '../../lib/taxView';
 import { formatShipDate, readBackorderDates, today } from '../../core/backorders';
-import { lineStockText, orderStockAt, type OrderStockAt } from '../../core/locations';
-import { editReservedOrder, readAllStock, recordReturn, RETURN_REASONS, StockError, type ReturnReason } from '../../core/stock';
+import { readStockFor } from '../../core/bundles';
+import { leftText, lineStockText, orderStockAt, type OrderStockAt } from '../../core/locations';
+import { editReservedOrder, readAllStock, recordReturn, RETURN_REASONS, StockError, type ReserveLineInput, type ReturnReason } from '../../core/stock';
 import { addOrderTags, orderTagsOf, removeOrderTags } from '../../lib/orderTags';
 import { MAX_TAGS_PER_ORDER, parseOrderTags } from '../../core/orderTags';
 import { appOfShop, noRefundMessage } from '../../lib/paymentApp';
@@ -49,14 +54,18 @@ r.get('/:id/edit', async (c) => {
   if (!o) return c.notFound();
   if (o.status !== 'reserved') { flash(c, 'err', 'Only order requests that haven’t been invoiced can be edited.'); return back(c, o.id); }
   if (o.channel === 'pos') { flash(c, 'err', 'A counter sale can’t be edited. Cancel it at the till and ring it up again.'); return back(c, o.id); }
-  const [lines, products, stock, backorder] = await Promise.all([getLines(c.env.DB, o.id), loadProducts(c.env.DB), readAllStock(c.env.DB), readBackorderDates(c.env.DB)]);
+  const [lines, products, stock, near, backorder] = await Promise.all([getLines(c.env.DB, o.id), loadProducts(c.env.DB), readAllStock(c.env.DB), readStockFor(c.env.DB, o.id), readBackorderDates(c.env.DB)]);
+  // With several locations: what can ship to this buyer, and what is only elsewhere.
+  const left = (key: string) => (near ? near[key] ?? 0 : stock[key] ?? 0);
+  const far = (key: string) => (stock[key] ?? 0) > left(key);
   const inOrder = new Set(lines.map((l) => l.slug));
   const addable = products.filter((p) => p.status !== 'archived').flatMap((p) => purchaseKeys(p).flatMap((key) => {
     // A product priced in BTC can't be added while there is no BTC rate.
     const item = resolveKey(p, key);
     if (!item) return [];
-    return [{ key, label: `${p.name}${item.title ? ` — ${item.title}` : ''}`, price: item.priceCents, stock: stock[key] ?? 0, draft: p.status === 'draft', backorder: p.kind === 'physical' && backorder[key] >= today() ? backorder[key] : null }];
-  })).filter((x) => !inOrder.has(x.key));
+    return [{ key, label: `${p.name}${item.title ? ` — ${item.title}` : ''}`, price: item.priceCents, stock: left(key), far: far(key), draft: p.status === 'draft', addons: !!p.addons?.length, backorder: p.kind === 'physical' && backorder[key] >= today() ? backorder[key] : null }];
+  })).filter((x) => !inOrder.has(x.key) || x.addons);
+  const elsewhere = lines.some((l) => far(l.slug)) || addable.some((x) => x.far);
   return render(c, `Edit ${o.id}`, 'orders', (
     <form class="page-narrow" method="post" action={`/admin/orders/${o.id}/edit`}>
       <PageHeader title="Edit order" back={`/admin/orders/${o.id}`} sub={`${o.id} · before the invoice is sent`} />
@@ -68,19 +77,22 @@ r.get('/:id/edit', async (c) => {
             <div class="line">
               <div class="flex-1"><div class="fw-6">{l.name}</div><div class="muted mono">{l.slug}</div></div>
               <div class="muted">{money(l.unit_price_cents)} ×</div>
-              <input type="number" name={`qty_${l.slug}`} value={String(l.quantity)} min={0} max={100} style="width:80px" aria-label={`Quantity of ${l.name}`} />
-              <span class="subtle" style="min-width:110px;text-align:right">{stock[l.slug] ?? 0} more in stock{backorder[l.slug] >= today() ? ', then backorder' : ''}</span>
+              <LineQuantity l={l} max={100} />
+              <span class="subtle" style="min-width:110px;text-align:right">{leftText(stock[l.slug] ?? 0, near ? left(l.slug) : null)}{backorder[l.slug] >= today() ? ', then backorder' : ''}</span>
             </div>
           ))}
         </div>
+        {elsewhere ? <p class="hint">Elsewhere: in stock at locations that don’t ship to this buyer’s country. Move units on the <a href="/admin/stock">Inventory</a> page, or change where a location ships to in <a href="/admin/settings/locations">Locations</a>.</p> : null}
         {addable.length ? (
           <div class="card-section">
             <h3 class="mb-8">Add a product</h3>
             <div class="row">
               <div class="field" style="flex:3"><label for="e-add">Product</label>
-                <select id="e-add" name="add_key"><option value="">—</option>{addable.map((x) => <option value={x.key} disabled={!x.stock && !x.backorder}>{x.label} · {money(x.price)} · {x.stock ? `${x.stock} in stock` : x.backorder ? `backorder, ships by ${formatShipDate(x.backorder, 'en-GB')}` : 'sold out'}{x.draft ? ' · draft' : ''}</option>)}</select></div>
+                <select id="e-add" name="add_key"><option value="">—</option>{addable.map((x) => <option value={x.key} disabled={!x.stock && !x.backorder}>{x.label} · {money(x.price)} · {x.stock ? `${x.stock} in stock` : x.backorder ? `backorder, ships by ${formatShipDate(x.backorder, 'en-GB')}` : x.far ? 'none for this buyer' : 'sold out'}{x.draft ? ' · draft' : ''}</option>)}</select></div>
               <div class="field flex-1"><label for="e-qty">Quantity</label><input id="e-qty" type="number" name="add_qty" value="1" min={1} max={100} /></div>
             </div>
+            <AddonFields prefix="ad" item="e-add" />
+            <AddonDefs products={products} />
           </div>
         ) : null}
         <div class="card-section">
@@ -98,18 +110,24 @@ r.post('/:id/edit', async (c) => {
   if (!o) return c.notFound();
   const b = await c.req.parseBody();
   const lines = await getLines(c.env.DB, o.id);
-  const next = lines.map((l) => ({ slug: l.slug, quantity: Math.max(0, Math.floor(Number(b[`qty_${l.slug}`] ?? l.quantity)) || 0) })).filter((l) => l.quantity > 0);
+  const next: ReserveLineInput[] = lines.map((l) => readQuantity(b, l)).map((l) => ({ ...l, quantity: Math.max(0, Math.floor(l.quantity) || 0) })).filter((l) => l.quantity > 0);
   const add = str(b.add_key, 100);
   if (add) {
     const q = Math.floor(Number(b.add_qty) || 0);
     if (q < 1) { flash(c, 'err', 'Enter a quantity for the product you add.'); return c.redirect(`/admin/orders/${o.id}/edit`, 303); }
-    next.push({ slug: add, quantity: q });
+    const addons = [{ units: q, picks: readPicks(b, 'ad') }];
+    // A line that stays gets more pieces, with extras of their own; a line set to 0 in the same edit does not come back at its old price.
+    const has = next.findIndex((l) => l.slug === add);
+    if (has >= 0) next[has] = { ...next[has], quantity: next[has].quantity + q, addons };
+    else if (lines.some((l) => l.slug === add)) { flash(c, 'err', 'That item is already on the order: change its quantity instead.'); return c.redirect(`/admin/orders/${o.id}/edit`, 303); }
+    else next.push({ slug: add, quantity: q, addons });
   }
   if (!next.length) { flash(c, 'err', 'An order needs at least one item. To drop it, cancel the order instead.'); return c.redirect(`/admin/orders/${o.id}/edit`, 303); }
-  const before = lines.map((l) => `${l.quantity}× ${l.name}`).join(', ');
+  const words = (list: OrderLine[]) => list.map((l) => `${l.quantity}× ${l.name}${addonNames(l.addons)}`).join(', ');
+  const before = words(lines);
   try {
-    const res = await editReservedOrder(c.env.DB, o.id, next);
-    const after = (await getLines(c.env.DB, o.id)).map((l) => `${l.quantity}× ${l.name}`).join(', ');
+    const res = await editReservedOrder(c.env.DB, o.id, next, orderSealKeys());
+    const after = words(await getLines(c.env.DB, o.id));
     await addEvent(c.env.DB, o.id, 'edit', `Order edited by ${who(c)}: ${before} → ${after}. New total ${money(res.totalCents)}${b.notify_note ? ' (buyer agreed)' : ''}.`, who(c));
     flash(c, 'ok', 'Order updated; stock moved.');
     return back(c, o.id);
@@ -177,6 +195,9 @@ export const RefundsCard = ({ o, rows, owner, app, credit = false, gift, exchang
   const { total: left, bitcoin, credit: asCredit, card } = refundLeft(o, rows, gift, exchanged);
   const toCard = !!gift?.card && !gift.card.voided && canRefundToBalance(o) && card > 0;
   if (!rows.length && !canRefund(o) && !toCredit && !toCard) return null;
+  if (awaitsBalance(o)) return (
+    <div class="card"><h2 class="mb-8">Refunds</h2><p class="muted m-0">Only the deposit of {money(invoiceTotal(o))} is paid. To give it back, cancel the order first; the refund form then shows here.</p></div>
+  );
   return (
     <div class="card">
       <div class="card-h"><h2>Refunds</h2>{left > 0 ? <span class="muted">{money(left)} left to refund</span> : <span class="badge b-ok">{exchanged ? 'Nothing left to refund' : 'Refunded in full'}</span>}</div>
@@ -285,7 +306,7 @@ export const ReturnsCard = ({ o, rows, lines, requests = [] }: { o: OrderView; r
     <div class="card">
       <div class="card-h"><h2>Returns</h2><div class="hstack">
         {o.status === 'shipped' && o.channel !== 'pos' ? <a class="btn" href={`/admin/orders/${o.id}/exchange`}>Exchange</a> : null}
-        {o.status === 'paid' || o.status === 'shipped' ? <a class="btn" href={`/admin/orders/${o.id}/return`}>Record a return</a> : null}
+        {(o.status === 'paid' && !o.balance_open) || o.status === 'shipped' ? <a class="btn" href={`/admin/orders/${o.id}/return`}>Record a return</a> : null}
       </div></div>
       {open.map((x) => (
         <Banner tone="info" title={x.want === 'exchange' ? 'Exchange requested by the buyer.' : 'Return requested by the buyer.'}>
@@ -326,6 +347,7 @@ r.get('/:id/return', async (c) => {
   if (!o) return c.notFound();
   if (o.status !== 'paid' && o.status !== 'shipped') { flash(c, 'err', 'Returns are recorded on paid or shipped orders.'); return back(c, o.id); }
   if (await pendingChange(c.env.DB, o.id)) { flash(c, 'err', 'A change to this order is waiting for payment. Cancel it first.'); return back(c, o.id); }
+  if (awaitsBalance(o)) { flash(c, 'err', 'Nothing of this order has shipped: only its deposit is paid.'); return back(c, o.id); }
   const [lines, rows] = await Promise.all([getLines(c.env.DB, o.id), loadReturns(c, o.id)]);
   const returned = returnedPieces(rows);
   return render(c, `Return ${o.id}`, 'orders', (
@@ -362,6 +384,7 @@ r.post('/:id/return', async (c) => {
   if (!o) return c.notFound();
   const b = await c.req.parseBody();
   if (await pendingChange(c.env.DB, o.id)) { flash(c, 'err', 'A change to this order is waiting for payment. Cancel it first.'); return back(c, o.id); }
+  if (awaitsBalance(o)) { flash(c, 'err', 'Nothing of this order has shipped: only its deposit is paid.'); return back(c, o.id); }
   const lines = await getLines(c.env.DB, o.id);
   const refund = parseMoney(b.refund) ?? -1;
   if (refund < 0 || refund > invoiceTotal(o)) { flash(c, 'err', `Enter a refund between 0 and ${money(invoiceTotal(o))}.`); return c.redirect(`/admin/orders/${o.id}/return`, 303); }
@@ -389,7 +412,7 @@ h1{font-size:22px;margin:0}.head{display:flex;justify-content:space-between;gap:
 h2{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#666;margin:0 0 6px}
 table{width:100%;border-collapse:collapse;margin-bottom:16px}th{text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:#666;border-bottom:1px solid #ccc;padding:6px 4px}
 td{padding:8px 4px;border-bottom:1px solid #eee;vertical-align:top}.num{text-align:right;white-space:nowrap}.mono{font-family:ui-monospace,Menlo,monospace;font-size:12px}
-.tick{width:16px;height:16px;border:1.5px solid #333;border-radius:3px;display:inline-block}
+.addon{font-weight:600}.tick{width:16px;height:16px;border:1.5px solid #333;border-radius:3px;display:inline-block}
 .totals{margin-left:auto;width:300px}.totals td{border:0;padding:3px 4px}.totals .grand td{border-top:2px solid #111;font-weight:700;font-size:15px;padding-top:8px}
 .note{background:#f6f6f6;padding:10px 12px;border-radius:6px;white-space:pre-wrap}.foot{margin-top:28px;color:#666;font-size:12px;border-top:1px solid #eee;padding-top:12px}
 .seller p{margin:0}.bar{max-width:780px;margin:16px auto 0;display:flex;gap:8px;justify-content:flex-end}
@@ -406,7 +429,7 @@ const PrintDoc = ({ o, lines, tender, doc, store, url, contact, seller, stockAt,
   const pieces = lines.reduce((n, l) => n + l.quantity, 0);
   const used = [tender.giftCents ? 'gift card' : '', tender.creditCents ? 'store credit' : ''].filter(Boolean).join(' and ');
   const inBitcoin = Math.max(0, invoiceTotal(o) - tender.giftCents - tender.creditCents);
-  const paid = o.status === 'paid' || o.status === 'shipped';
+  const paid = o.status === 'paid' || o.status === 'shipped', split = o.deposit_cents != null && !!o.balance_open;
   // Lines at different rates, or sold without VAT: each line says its rate, or its price without VAT.
   const terms = stampedTerms(o, lines);
   const perLine = doc === 'invoice' && terms && !singleRate(terms, taxLinesOf(lines)) ? orderTax(terms, taxLinesOf(lines), o.discount_cents ?? 0, 0).lines : null;
@@ -433,8 +456,10 @@ const PrintDoc = ({ o, lines, tender, doc, store, url, contact, seller, stockAt,
           <tr>{doc === 'slip' ? <td><span class="tick" /></td> : null}<td>{l.name}{doc === 'invoice' && chosenAmountText(l) ? <div class="muted">Buyer's price: {chosenAmountText(l)} each</div> : null}{lineTax(i, l)}{l.backorder_qty && l.backorder_date ? <div class="muted">Backorder: {l.backorder_qty}, ships by {formatShipDate(l.backorder_date, 'en-GB')}</div> : null}
             {/* A bundle: what to pick for this line, as ordered. */}
             {l.components?.map((x) => <div class="muted">{x.quantity * l.quantity} × {x.name}</div>)}
+            {/* What to engrave, wrap or add: on the packing slip as clearly as the item. */}
+            {addonLines(l).map((x) => <div class={doc === 'slip' ? 'addon' : 'muted'}>{x}</div>)}
             {doc === 'slip' && lineStockText(l, stockAt) ? <div class="muted">From {lineStockText(l, stockAt)}</div> : null}</td><td class="mono">{l.sku || '—'}</td><td class="num">{l.quantity}</td>
-            {doc === 'invoice' ? <><td class="num">{money(l.unit_price_cents)}</td><td class="num">{money(l.line_cents)}</td></> : null}</tr>
+            {doc === 'invoice' ? <><td class="num">{money(l.unit_price_cents)}</td><td class="num">{money(lineTotal(l))}</td></> : null}</tr>
         ))}</tbody>
       </table>
       {doc === 'invoice' ? (
@@ -445,16 +470,16 @@ const PrintDoc = ({ o, lines, tender, doc, store, url, contact, seller, stockAt,
           <tr><td>Shipping{o.shipping_rate ? ` (${o.shipping_rate})` : ''}</td><td class="num">{o.shipping_cents != null ? money(o.shipping_cents) : 'not quoted yet'}</td></tr>
           {vatRows(o, (rate) => `VAT (${rate}), added at checkout`).map((v) => <tr><td>{v.label}</td><td class="num">{v.minus ? '−' : ''}{money(v.cents)}</td></tr>)}
           <tr class="grand"><td>Total</td><td class="num">{money(orderValue(o))}</td></tr>
-          {orderValue(o) !== invoiceTotal(o) ? <tr><td>Paid</td><td class="num">{money(invoiceTotal(o))}</td></tr> : null}
+          {split ? <><tr><td>{paid ? 'Deposit, paid' : 'Deposit, to pay first'}</td><td class="num">{money(o.deposit_cents!)}</td></tr><tr><td>To pay before it ships</td><td class="num">{money(balanceCents(o))}</td></tr></> : orderValue(o) !== invoiceTotal(o) ? <tr><td>Paid</td><td class="num">{money(invoiceTotal(o))}</td></tr> : null}
           {tender.giftCents ? <tr><td>Gift card</td><td class="num">−{money(tender.giftCents)}</td></tr> : null}
           {tender.creditCents ? <tr><td>Store credit</td><td class="num">−{money(tender.creditCents)}</td></tr> : null}
-          {used ? <tr class="grand"><td>{paid ? 'Paid in bitcoin' : 'To pay in bitcoin'}</td><td class="num">{money(inBitcoin)}</td></tr> : null}
+          {used ? <tr class="grand"><td>{paid ? 'Paid in bitcoin' : 'To pay in bitcoin'}{split ? ' (deposit)' : ''}</td><td class="num">{money(inBitcoin)}</td></tr> : null}
         </tbody></table>
       ) : <p><b>{pieces}</b> item{pieces === 1 ? '' : 's'} in this parcel.</p>}
       {o.vat_reverse ? <p><b>{reverseNote(o)}</b></p> : null}
       {doc === 'slip' && o.buyer_note ? <><h2>Buyer note</h2><div class="note">{o.buyer_note}</div></> : null}
       <div class="foot">{doc === 'invoice'
-        ? <>{used && !inBitcoin ? `Paid in full by ${used}` : <>Paid {used ? `by ${used} and ` : ''}in bitcoin, on-chain{o.btcpay_invoice_id ? <> · Invoice <span class="mono">{o.btcpay_invoice_id}</span></> : null}</>}. {paid ? '' : 'Not paid yet. '}Questions: {contact}</>
+        ? <>{used && !inBitcoin ? `Paid${split ? '' : ' in full'} by ${used}` : <>Paid {used ? `by ${used} and ` : ''}in bitcoin, on-chain{o.btcpay_invoice_id ? <> · Invoice <span class="mono">{o.btcpay_invoice_id}</span></> : null}</>}. {paid ? (split ? 'Only the deposit is paid so far. ' : '') : 'Not paid yet. '}Questions: {contact}</>
         : <>Thank you for your order. Questions: {contact}</>}</div>
     </section>
   );

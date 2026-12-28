@@ -242,6 +242,13 @@ export interface OrderMeta {
 export type OrderView = SiteOrder & { [K in Exclude<keyof OrderMeta, 'order_id'>]: OrderMeta[K] | null } & {
   /** epoch ms of orders.created_at, for sorting/formatting */
   created_ms: number;
+  /** Paid in two (core/deposits.ts): what the first payment is for, and 1 until the rest is paid. Null, 0: paid at once. */
+  deposit_cents?: number | null;
+  balance_open?: number;
+  deposit_paid_at?: number | null;
+  balance_requested_at?: number | null;
+  balance_due_at?: number | null;
+  balance_paid_at?: number | null;
   /** Parcels shipped so far (order_shipments), for the "Partly shipped" badge. */
   parcels?: number;
   /** Comma-joined staff tags (order_tags). */
@@ -273,6 +280,11 @@ export interface OrderLine {
   components?: import('./core/bundles.ts').Component[];
   /** What a price rule took off this line (core/priceRules.ts). */
   break_cents?: number;
+  /** Its add-ons (core/addons.ts), and what they cost in all on top of line_cents. Texts are opened, or null once erased. */
+  addon_cents?: number;
+  addons?: import('./core/addons.ts').OrderAddons[];
+  /** The names in the language the order was placed in (core/lineText.ts). Only for what the buyer reads. */
+  inLang?: { lang: string; name: string; addons?: import('./core/addons.ts').OrderAddons[] };
   /** The line's VAT rate and VAT (core/orderTax.ts); NULL on older orders. */
   vat_rate_bps?: number | null;
   vat_cents?: number | null;
@@ -316,6 +328,8 @@ export type AppVars = {
   flash: import('./lib/auth').Flash | null;
   /** The storefront theme for this request: the live one, or the editor's draft in its preview. */
   theme: Theme;
+  /** Settings → General store description, in the page's language. */
+  storeDescription: string;
   /** True when the page renders inside the admin's theme editor. */
   themeEditor: boolean;
   /** The storefront language of this request (i18n/index.ts); the default language outside a prefixed page. */

@@ -9,17 +9,23 @@
 import config from 'bitpify-store-config';
 import type { ProductSpec } from './config.ts';
 import type { ProductKind } from './digital.ts';
+import { parseAddons, type Addon } from './addons.ts';
 import { checkAmount, termsOf, type PwywTerms } from './pwyw.ts';
 import { numberLocale } from '../i18n/index.ts';
-import { localize, localizeOne } from './translations.ts';
+import { localize } from './translations.ts';
+import { localizeCatalogTexts } from './textTranslations.ts';
+import { contentLang, contentShowsMachine } from '../i18n/index.ts';
 import { loadBundles, type Bundle } from './bundles.ts';
+import { MAX_DUE_PER_RUN } from './schedule.ts';
+import { HTML_CACHE_BUMP_SQL } from './htmlCacheVersion.ts';
 
 type D1Database = import('@cloudflare/workers-types').D1Database;
 
 export type ProductStatus = 'active' | 'draft' | 'archived';
 export const PRODUCT_STATUSES: readonly ProductStatus[] = ['active', 'draft', 'archived'];
 
-export type ProductOption = { name: string; values: string[] };
+/** `label` and `valueLabels` (in the order of `values`): the same in the page's language (core/textTranslations.ts). Variants are found by `values`. */
+export type ProductOption = { name: string; values: string[]; label?: string; valueLabels?: string[] };
 
 /** One purchasable combination of a product's options. */
 export type Variant = {
@@ -28,7 +34,7 @@ export type Variant = {
   key: string;
   /** One value per option, in option order. */
   options: string[];
-  /** "Proof / 1 oz" */
+  /** "Proof / 1 oz", in the page's language. */
   title: string;
   /** Price in the store currency (converted at the current rate when the product is priced in BTC). */
   priceCents: number;
@@ -67,6 +73,8 @@ export type Product = {
   barcode: string;
   description: string;
   status: ProductStatus;
+  /** A draft with a date goes on sale by itself then. Null once it has, and on any other status. */
+  publishAt?: number | null;
   sortKey: number;
   mintage: number | null;
   /** Weight in grams; null = not weighed (counts as 0 toward weight brackets). */
@@ -87,6 +95,8 @@ export type Product = {
   seoDescription: string;
   /** Pre-order: when set ("Ships in March 2027"), the product is sold ahead of shipping and the button says Pre-order. */
   preorderNote: string;
+  /** Percent of a pre-order paid at checkout (core/deposits.ts); 0: all of it. */
+  depositPct: number;
   /** 'digital': sold as downloads (and license keys), with no shipping and no weight (core/digital.ts). */
   kind: ProductKind;
   /** A gift card (lib/giftcards.ts): digital, and its price is what the card is worth. */
@@ -106,6 +116,10 @@ export type Product = {
    * (priceCents / priceSats are the minimum). Null for a fixed price, and always null on a product with variants.
    */
   pwyw: PwywTerms | null;
+  /** What a buyer can add to one (core/addons.ts): engraving, a gift box. Empty for most products. */
+  addons?: Addon[];
+  /** products.addons as stored: what orders are priced from, never translated. */
+  addonsRaw?: string;
   /** Set for a bundle (core/bundles.ts): what it contains. It has no stock of its own. */
   bundle?: Bundle | null;
   /** The BTC rate this product's store-currency prices were converted at (BTC-priced products), else null. */
@@ -198,9 +212,12 @@ type ProductRow = {
   seo_title?: string;
   seo_description?: string;
   preorder_note?: string;
+  deposit_pct?: number;
   price_unit?: string;
   kind?: string;
   gift_card?: number;
+  publish_at?: number | null;
+  addons?: string;
   download_days?: number;
   download_limit?: number;
   license_keys?: number;
@@ -230,7 +247,9 @@ function parseJsonArray(text: string): unknown[] {
   }
 }
 
-export function rowToProduct(row: ProductRow): Product {
+export function rowToProduct(row: ProductRow, now = Date.now()): Product {
+  // The date decides, not the job that later writes 'active' into the row: on sale to the second, and if the job is late too.
+  const due = row.status === 'draft' && row.publish_at != null && row.publish_at <= now;
   const images = parseJsonArray(row.images).filter((x): x is string => typeof x === 'string' && IMAGE_REF_RE.test(x));
   const specs = parseJsonArray(row.specs).flatMap((s) => {
     if (!s || typeof s !== 'object') return [];
@@ -254,12 +273,15 @@ export function rowToProduct(row: ProductRow): Product {
     seoTitle: row.seo_title ?? '',
     seoDescription: row.seo_description ?? '',
     preorderNote: row.preorder_note ?? '',
+    depositPct: row.deposit_pct ?? 0,
     kind: row.kind === 'digital' ? 'digital' : 'physical',
     giftCard: row.kind === 'digital' && row.gift_card === 1,
     downloadDays: row.download_days ?? 30,
     downloadLimit: row.download_limit ?? 5,
     licenseKeys: row.license_keys === 1,
     pwyw: termsOf(row),
+    addons: row.gift_card === 1 ? [] : parseAddons(row.addons),
+    addonsRaw: row.gift_card === 1 ? '[]' : row.addons ?? '[]',
     perBtc: null,
     variants: [],
     priceUnit: row.price_unit === 'btc' ? 'btc' : 'fiat',
@@ -273,7 +295,8 @@ export function rowToProduct(row: ProductRow): Product {
     costCents: row.cost_cents ?? null,
     barcode: row.barcode ?? '',
     description: row.description,
-    status: row.status,
+    status: due ? 'active' : row.status,
+    publishAt: row.status === 'draft' && !due ? row.publish_at ?? null : null,
     sortKey: row.sort_key,
     mintage: row.mintage,
     weightG: row.weight_g ?? null,
@@ -372,19 +395,31 @@ export async function withBtcPrices(products: Product[], perBtc?: number | null)
 const bySlug = (p: Product) => p.slug;
 const byDisplayOrder = (a: Product, b: Product) => a.sortKey - b.sortKey || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0);
 
+/** Names and long texts, then options, add-ons and details, in the page's language. */
+async function inPageLanguage(db: D1Database, products: Product[]): Promise<Product[]> {
+  const lang = contentLang();
+  if (!lang || !products.length) return products;
+  return localizeCatalogTexts(db, await localize(db, 'product', products, bySlug), lang, !contentShowsMachine());
+}
+
 /** Every product (any status), in display order. */
 export async function loadProducts(db: D1Database, opts: { status?: ProductStatus } = {}): Promise<Product[]> {
-  const stmt = opts.status
-    ? db.prepare('SELECT * FROM products WHERE status = ?1').bind(opts.status)
-    : db.prepare('SELECT * FROM products');
+  // A scheduled draft may be on sale already (rowToProduct), so both ask for the dated drafts and let the row decide.
+  const stmt = opts.status === 'active'
+    ? db.prepare("SELECT * FROM products WHERE status = 'active' OR (status = 'draft' AND publish_at IS NOT NULL)")
+    : opts.status
+      ? db.prepare('SELECT * FROM products WHERE status = ?1').bind(opts.status)
+      : db.prepare('SELECT * FROM products');
   const { results } = await stmt.all<ProductRow>();
-  return localize(db, 'product', await withBtcPrices(await withBundles(db, await withVariants(db, (results ?? []).map(rowToProduct).sort(byDisplayOrder)), true)), bySlug);
+  const now = Date.now();
+  const rows = (results ?? []).map((x) => rowToProduct(x, now)).filter((p) => !opts.status || p.status === opts.status);
+  return inPageLanguage(db, await withBtcPrices(await withBundles(db, await withVariants(db, rows.sort(byDisplayOrder)), true)));
 }
 
 export async function getProduct(db: D1Database, slug: string): Promise<Product | null> {
   if (!SLUG_RE.test(slug)) return null;
   const row = await db.prepare('SELECT * FROM products WHERE slug = ?1').bind(slug).first<ProductRow>();
-  return row ? localizeOne(db, 'product', (await withBtcPrices(await withBundles(db, await withVariants(db, [rowToProduct(row)]))))[0], bySlug) : null;
+  return row ? (await inPageLanguage(db, await withBtcPrices(await withBundles(db, await withVariants(db, [rowToProduct(row)])))))[0] : null;
 }
 
 /** Products by slug, for the given slugs only. */
@@ -395,8 +430,33 @@ export async function getProducts(db: D1Database, slugs: readonly string[]): Pro
     .prepare('SELECT * FROM products WHERE slug IN (SELECT value FROM json_each(?1))')
     .bind(JSON.stringify(wanted))
     .all<ProductRow>();
-  const list = await localize(db, 'product', await withBtcPrices(await withBundles(db, await withVariants(db, (results ?? []).map(rowToProduct)))), bySlug);
+  const list = await inPageLanguage(db, await withBtcPrices(await withBundles(db, await withVariants(db, (results ?? []).map((x) => rowToProduct(x))))));
   return new Map(list.map((p) => [p.slug, p]));
+}
+
+/**
+ * Makes scheduled products whose time has come active in the table (every minute, src/index.tsx). The shop already
+ * sells them by then; this writes it down, logs it, and drops cached pages. Safe to run twice: the date goes with the change.
+ */
+export async function publishDueProducts(db: D1Database, now = Date.now()): Promise<string[]> {
+  const { results } = await db.prepare("SELECT slug, publish_at FROM products WHERE status = 'draft' AND publish_at IS NOT NULL AND publish_at <= ?1 ORDER BY publish_at LIMIT ?2")
+    .bind(now, MAX_DUE_PER_RUN).all<{ slug: string; publish_at: number }>();
+  if (!results?.length) return [];
+  const done: string[] = [];
+  const CHUNK = 25;
+  for (let i = 0; i < results.length; i += CHUNK) {
+    const part = results.slice(i, i + CHUNK);
+    const res = await db.batch([
+      ...part.flatMap((x) => [
+        // Only if nobody changed the date or the status since it was read.
+        db.prepare("UPDATE products SET status = 'active', publish_at = NULL, updated_at = ?3 WHERE slug = ?1 AND status = 'draft' AND publish_at = ?2").bind(x.slug, x.publish_at, now),
+        db.prepare("INSERT INTO cms_activity (at, admin_id, admin, what) SELECT ?1, 'system', 'Schedule', ?2 WHERE changes() = 1").bind(now, `product went live: ${x.slug}`),
+      ]),
+      db.prepare(HTML_CACHE_BUMP_SQL),
+    ]);
+    part.forEach((x, k) => { if (res[k * 2].meta.changes) done.push(x.slug); });
+  }
+  return done;
 }
 
 /**

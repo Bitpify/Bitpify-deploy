@@ -32,7 +32,8 @@
 
 import { type Indexer, rowAad, type Sealer, seal } from "./seal.ts";
 import { orderVat, orderVatAdded } from "./vat.ts";
-import { extendTerms, orderTax, stampedTerms, taxStatements, type TaxTerms } from "./orderTax.ts";
+import { depositCents, depositPcts, type DepositPcts } from "./deposits.ts";
+import { extendTerms, NO_TAX, orderTax, stampedTerms, taxStatements, type TaxTerms } from "./orderTax.ts";
 import { capDiscounts, parseOrderDiscounts } from "./discounts.ts";
 import type { D1Database, D1PreparedStatement } from "@cloudflare/workers-types";
 import { chosenPrice, CURRENCY, getProducts, purchaseKeys, resolveKey, splitKey, type PriceUnit, type Product } from "./catalog.ts";
@@ -42,8 +43,9 @@ import { balanceOf, holdStatements, planTender, releaseStatement, type TenderPar
 import { htmlCacheBump } from "./htmlCacheVersion.ts";
 import { countedReturnSql, overReturnedSql } from "./exchange.ts";
 import { canBackorder, fillStatement, returnedSql, shippedSql, today, waitingOf, waitingSql } from "./backorders.ts";
-import { availableSql, forOrder, orderDone, orderLocation, reachesSql, stockForCountry, takeAt } from "./locations.ts";
+import { availableSql, forOrder, orderDone, orderLocation, reachesSql, stockAroundOrder, stockForCountry, takeAt } from "./locations.ts";
 import { countryCode } from "./countries.ts";
+import { ADDON_TABLE, addonGuard, addonRowId, insertAddonRow, needsAddons, orderAddons, resolveLine, type LineAddons, type OrderAddons, type ResolvedAddons } from "./addons.ts";
 import { BUNDLE_STOCK_SQL, bundleGuard, componentStatements, lineStock, orderComponents, type Component, sameItems } from "./bundles.ts";
 
 /** `<prefix>-` + UTC `YYYYMMDD` + `-` + 8 lowercase hex chars. */
@@ -67,6 +69,15 @@ export type ReserveLineInput = {
    * batch. Left out on such a product (staff orders), the line is priced at the minimum.
    */
   amount?: number;
+  /**
+   * Add-ons (core/addons.ts): which answers for how many of the units. Priced and checked here, never by the caller.
+   * Left out is the same as none, which is refused on a product that requires one. null: not asked here, because the
+   * line keeps what it was ordered with (editReservedOrder counts it).
+   * Editing an order: more sets for a line that is already on it, counted in its quantity.
+   */
+  addons?: readonly LineAddons[] | null;
+  /** Editing an order: the units left of each set of add-ons already on the line (order_line_addons.n). */
+  keep?: readonly { n: number; units: number }[];
 };
 
 /** The buyer-chosen amount of a line, and the bounds it was accepted under (order_lines.chosen_*). */
@@ -112,6 +123,8 @@ export type ReserveOrderInput = {
    * towards discount_cents and the order's discount title, with no redemption row.
    */
   extraDiscounts?: { title: string; amountCents: number }[];
+  /** The discount may also pay for add-ons: an exchange's credit is money, not a price cut. */
+  discountAddons?: boolean;
   /** What a price rule took off each line, by stock key (core/priceRules.ts). Already part of extraDiscounts. */
   lineBreaks?: Record<string, number>;
   /** Blind index of the buyer email, for once-per-customer discounts. */
@@ -146,6 +159,11 @@ export type ReserveOrderInput = {
    * rate changes never rewrite receipts. Omitted: untaxed (NULL columns).
    */
   vat?: import('./vat.ts').OrderVat | null;
+  /**
+   * Paid in two (core/deposits.ts): the percentage of each pre-order line taken now. The amount is worked out here from
+   * the exact lines; `expectCents`, what the buyer was shown, must be the same or the order is refused with code "deposit".
+   */
+  deposit?: { pcts: DepositPcts; expectCents?: number | null } | null;
   /** How the order was sold: 'inclusive' prices contained the tax, 'exclusive' it is added on top. */
   vatMode?: 'inclusive' | 'exclusive' | null;
   /**
@@ -203,6 +221,11 @@ export type ReservedOrder = {
     giftCard: boolean;
     /** A bundle line's items, per unit; empty for any other line. */
     components: Component[];
+    /** What its add-ons cost in all, on top of lineCents, and which they are (core/addons.ts). */
+    addonCents: number;
+    addons: ResolvedAddons[];
+    /** The product's add-ons these were priced from; null for none. */
+    addonsFrom: { addonsRaw?: string; priceUnit: PriceUnit } | null;
   }>;
 };
 
@@ -221,7 +244,7 @@ export type ShopStock = {
  * `amount`: a chosen amount was refused; `price_changed`: a product's pay-what-you-want terms moved under the order;
  * `unreachable`: there is stock, but not at locations that ship to the buyer's country.
  */
-export type StockErrorCode = "invalid" | "unavailable" | "unreachable" | "discount" | "email_limit" | "amount" | "price_changed" | "pickup_code" | "exchange" | "balance" | "backorder";
+export type StockErrorCode = "invalid" | "unavailable" | "unreachable" | "discount" | "email_limit" | "amount" | "addons" | "price_changed" | "pickup_code" | "exchange" | "balance" | "backorder" | "deposit";
 
 export class StockError extends Error {
   readonly code: StockErrorCode;
@@ -390,6 +413,10 @@ export async function pricedLines(db: D1Database, lines: readonly ReserveLineInp
     if (product.bundle && !product.bundle.sellable && !recorded?.has(item.key)) {
       throw new StockError("unavailable", `${product.name} can’t be sold right now: one of its items is not active or no longer fits a bundle.`, item.key);
     }
+    const extras = line.addons === null ? { ok: true as const, cents: 0, addons: [] } : resolveLine(product, line.quantity, line.addons ?? []);
+    if (!extras.ok) throw new StockError("addons", extras.error, item.key);
+    // A gift card has none, whatever was set up before it became one, so there is nothing to guard.
+    const added = { addonCents: extras.cents, addons: extras.addons, addonsFrom: line.addons === null || product.giftCard ? null : { addonsRaw: product.addonsRaw, priceUnit: product.priceUnit } };
     const components: Component[] = product.bundle?.items.map((i) => ({ slug: i.key, quantity: i.quantity, name: i.name })) ?? [];
     // The buyer's own price: only for a pay-what-you-want product, only inside its terms. Never trusted from the
     // caller: an amount on a fixed-price line is refused, not ignored.
@@ -405,6 +432,7 @@ export async function pricedLines(db: D1Database, lines: readonly ReserveLineInp
         chosen: priced.chosen,
         giftCard: !!product.giftCard,
         components,
+        ...added,
       };
     }
     return {
@@ -416,6 +444,7 @@ export async function pricedLines(db: D1Database, lines: readonly ReserveLineInp
       chosen: null,
       giftCard: !!product.giftCard,
       components,
+      ...added,
     };
   });
 }
@@ -458,10 +487,12 @@ export async function reserveOrder(db: D1Database, input: ReserveOrderInput): Pr
     throw new StockError("invalid", "That location is not active.");
   }
   const lines = await pricedLines(db, input.lines);
-  const subtotalCents = lines.reduce((sum, line) => sum + line.lineCents, 0);
+  const goodsCents = lines.reduce((sum, line) => sum + line.lineCents, 0);
+  const subtotalCents = goodsCents + lines.reduce((sum, line) => sum + line.addonCents, 0);
   const discounts = input.discounts ?? [];
   const extra = (input.extraDiscounts ?? []).filter((d) => d.amountCents > 0);
-  const discountCents = Math.min(subtotalCents, [...discounts, ...extra].reduce((n, d) => n + Math.max(0, Math.floor(d.amountCents)), 0));
+  // Add-ons are never discounted (core/addons.ts).
+  const discountCents = Math.min(input.discountAddons ? subtotalCents : goodsCents, [...discounts, ...extra].reduce((n, d) => n + Math.max(0, Math.floor(d.amountCents)), 0));
   // The tip was priced by the caller (core/placeOrder.ts); it must still fit the cap on these exact goods.
   const tip = input.tip ?? null;
   const tipCents = tip ? tip.cents : 0;
@@ -470,9 +501,16 @@ export async function reserveOrder(db: D1Database, input: ReserveOrderInput): Pr
     if (!Number.isSafeInteger(tip.cents) || tip.cents < 0 || tip.cents > tipCap(subtotalCents - discountCents, tip.maxPct)) throw new StockError("amount", "That tip is above what this shop takes.");
   }
   const terms = input.taxTerms && input.taxTerms.mode !== 'off' ? input.taxTerms : null;
-  const tax = terms && orderTax(terms, lines.map((l) => ({ slug: l.slug, cents: l.giftCard ? 0 : l.lineCents, breakCents: input.lineBreaks?.[l.slug] ?? 0 })),
+  const tax = terms && orderTax(terms, lines.map((l) => ({ slug: l.slug, cents: l.giftCard ? 0 : l.lineCents, breakCents: input.lineBreaks?.[l.slug] ?? 0, extraCents: l.addonCents })),
     discountCents, Math.max(0, Math.round(input.shipping?.quoteCents ?? 0)));
   const totalCents = subtotalCents - discountCents - (tax?.reliefCents ?? 0) + tipCents;
+  // What each line cost the buyer, VAT included: the deposit is a part of that.
+  const deposit = input.deposit
+    ? depositCents(orderTax(terms ?? NO_TAX, lines.map((l) => ({ slug: l.slug, cents: l.lineCents, breakCents: input.lineBreaks?.[l.slug] ?? 0, extraCents: l.addonCents })), discountCents, 0).lines, input.deposit.pcts)
+    : null;
+  if (input.deposit && (deposit === null || (input.deposit.expectCents != null && input.deposit.expectCents !== deposit))) {
+    throw new StockError("deposit", deposit === null ? "These items are paid at once: a deposit isn’t offered for them." : "The deposit changed.");
+  }
   const freeShipping = discounts.some((d) => d.freeShipping);
   // What the order got, one row per discount, adding up to discountCents.
   const discountRows = capDiscounts([
@@ -517,7 +555,7 @@ export async function reserveOrder(db: D1Database, input: ReserveOrderInput): Pr
   if (input.tender) {
     const balances: TenderPart[] = [];
     for (const account of input.tender.accounts) balances.push({ account, cents: await balanceOf(db, account, CURRENCY) });
-    parts = planTender(balances, totalCents + Math.max(0, Math.round(input.tender.extraDueCents)));
+    parts = planTender(balances, deposit ?? totalCents + Math.max(0, Math.round(input.tender.extraDueCents)));
   }
 
   const statements: D1PreparedStatement[] = [
@@ -611,8 +649,11 @@ export async function reserveOrder(db: D1Database, input: ReserveOrderInput): Pr
     );
   }
 
+  let addonRows = 0;
   for (const line of lines) {
     statements.push(insertLine(db, input.id, line, input.lineBreaks?.[line.slug] ?? 0, undefined, locationId));
+    if (line.addonsFrom) statements.push(addonGuard(db, splitKey(line.slug).slug, line.addonsFrom));
+    for (const a of line.addons) statements.push(insertAddonRow(db, input.id, await sealedAddons(input.seal ?? null, input.id, ++addonRows, line.slug, a)));
     if (input.seenBackorders) statements.push(backorderGuard(db, input.id, line.slug, input.seenBackorders[line.slug] ?? null));
     // The product's terms are read before this batch. If staff changed them meanwhile (turned pay what you want
     // off, raised the minimum, lowered the maximum, switched the price unit), the whole order rolls back.
@@ -625,6 +666,12 @@ export async function reserveOrder(db: D1Database, input: ReserveOrderInput): Pr
   // After the stock guards, which read changes().
   statements.push(...holdStatements(db, input.id, CURRENCY, parts, Date.now()));
   if (terms && tax) statements.push(...taxStatements(db, input.id, terms, tax));
+  if (deposit !== null) {
+    statements.push(
+      db.prepare("UPDATE orders SET deposit_cents = ?2, balance_open = 1 WHERE id = ?1").bind(input.id, deposit),
+      db.prepare("INSERT INTO order_balances (order_id, pcts) VALUES (?1, ?2)").bind(input.id, JSON.stringify(input.deposit!.pcts)),
+    );
+  }
   if (input.vatCheck) statements.push(db.prepare("UPDATE orders SET vat_check = ?2 WHERE id = ?1").bind(input.id, JSON.stringify(input.vatCheck)));
   statements.push(...(input.also ?? []));
   // Last, after the guards that read changes(): cached storefront pages show the new stock at once.
@@ -648,6 +695,9 @@ export async function reserveOrder(db: D1Database, input: ReserveOrderInput): Pr
     }
     if (message.includes("exchange_conflict")) {
       throw new StockError("exchange", "The order changed meanwhile.");
+    }
+    if (message.includes("addons_changed")) {
+      throw new StockError("price_changed", "The extras of an item changed while the order was sent.");
     }
     if (message.includes("bundle_changed")) {
       throw new StockError("price_changed", "The contents of a bundle changed while the order was sent.");
@@ -691,6 +741,19 @@ async function unreachableLine(db: D1Database, lines: ReservedOrder["lines"], co
   // Something is short everywhere: that is what to say.
   if (!short.length || short.some(([slug, n]) => (all.get(slug) ?? 0) < n)) return null;
   return lineOf(lines, short[0][0]) ?? null;
+}
+
+/**
+ * After an edit or a reopening was refused for stock: there is enough, but not where it can ship to the buyer. Null when
+ * it is short everywhere, or the shop has no locations. `failed` is the line that was refused and `items` the stock it
+ * takes: another line of the order may be short on purpose, waiting on backorder.
+ */
+async function farFromOrder(db: D1Database, orderId: string, need: ReadonlyMap<string, number>, failed: string, items: readonly string[]): Promise<StockError | null> {
+  const around = await stockAroundOrder(db, orderId);
+  const short = items.map((slug) => [slug, need.get(slug) ?? 0] as const).filter(([slug, n]) => (around.get(slug)?.near ?? 0) < n);
+  if (!short.length || short.some(([slug, n]) => (around.get(slug)?.all ?? 0) < n)) return null;
+  const to = (await db.prepare("SELECT buyer_country AS country FROM orders WHERE id = ?1").bind(orderId).first<{ country: string | null }>())?.country;
+  return new StockError("unreachable", `No location that ships to ${to || "the buyer's country"} has enough of ${failed} in stock. Nothing was changed.`, failed);
 }
 
 /**
@@ -743,14 +806,14 @@ function insertLine(db: D1Database, orderId: string, line: ReservedOrder["lines"
   return db
     .prepare(
       `INSERT INTO order_lines (order_id, slug, quantity, unit_price_cents, line_cents, variant_title, chosen_amount, chosen_unit, chosen_min, chosen_max, gift_card, break_cents,
-         backorder_qty, backorder_owed, backorder_date)
+         addon_cents, backorder_qty, backorder_owed, backorder_date)
        WITH setting(day) AS (
          SELECT (SELECT s.backorder_date FROM stock s JOIN products p ON p.slug = ?13
                   WHERE s.slug = ?2 AND s.backorder_date >= ?14 AND p.kind = 'physical' AND ${reachesSql("?1")})
        ), short(n, day) AS (
          SELECT MAX(0, MIN(?3 - ${availableSql("?1", "?2")}, CASE WHEN day IS NULL THEN ?16 ELSE ?3 END)), day FROM setting
        )
-       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?18,
          MAX(n, MIN(?15, ?3)), n,
          CASE WHEN MAX(n, MIN(?15, ?3)) = 0 THEN NULL
               WHEN n > ?16 AND day IS NOT NULL THEN MAX(day, COALESCE(?17, day))
@@ -759,7 +822,14 @@ function insertLine(db: D1Database, orderId: string, line: ReservedOrder["lines"
     )
     .bind(orderId, line.slug, line.quantity, line.unitPriceCents, line.lineCents, line.variantTitle,
       line.chosen?.amount ?? null, line.chosen?.unit ?? null, line.chosen?.min ?? null, line.chosen?.max ?? null, line.giftCard ? 1 : 0, breakCents,
-      line.components.length || at !== null ? "" : splitKey(line.slug).slug, today(), kept?.qty ?? 0, kept?.owed ?? 0, kept?.date ?? null);
+      line.components.length || at !== null ? "" : splitKey(line.slug).slug, today(), kept?.qty ?? 0, kept?.owed ?? 0, kept?.date ?? null, line.addonCents);
+}
+
+/** A set of answers as it is stored: what the buyer typed only sealed. `n` numbers the rows of one order. */
+export async function sealedAddons(keys: { sealer: Sealer } | null, orderId: string, n: number, slug: string, a: ResolvedAddons) {
+  const typed = Object.keys(a.texts).length > 0;
+  if (typed && !keys) throw new StockError("invalid", "A typed extra needs the customer-data keys.");
+  return { n, line_slug: slug, units: a.units, unitCents: a.unitCents, items: a.items, pii: typed ? await seal(keys!.sealer, { texts: a.texts }, rowAad(ADDON_TABLE, addonRowId(orderId, n))) : null };
 }
 
 /** Aborts the batch (backorder_guard, migrations/0069) when the line is backordered and the buyer saw another date, or none. */
@@ -871,8 +941,25 @@ export async function reopenExpiredOrder(
     const guard = readGuardFailure(error);
     if (!guard.failed) throw error;
     if (guard.slug === "order-moved-on") throw new StockError("invalid", "This order is not expired any more.");
+    const far = at === null && guard.slug ? await farFromOrder(db, orderId, new Map((held ?? []).map((s) => [s.slug, s.units])), guard.slug, [guard.slug]).catch(() => null) : null;
+    if (far) throw far;
     throw new StockError("unavailable", "Not enough stock to reopen this order.", guard.slug);
   }
+}
+
+/**
+ * The sets of add-ons left on a line whose quantity changes. Staff say how many of each set stay (`keep`); without
+ * that, all of them do, which only fits while the line has room. Plain units can't be added to a product that
+ * requires an add-on.
+ */
+export function keptAddons(rows: readonly OrderAddons[], next: { slug: string; quantity: number; keep?: readonly { n: number; units: number }[] }, wasQuantity: number, required: boolean): OrderAddons[] {
+  const left = rows.map((r) => ({ ...r, units: next.keep?.find((k) => k.n === r.n)?.units ?? r.units }));
+  if (left.some((r) => !Number.isInteger(r.units) || r.units < 0 || r.units > MAX_LINE_QTY)) throw new StockError("invalid", "Quantities must be whole numbers.");
+  const units = left.reduce((n, r) => n + r.units, 0);
+  if (units > next.quantity) throw new StockError("invalid", "Say how many of the pieces with extras stay on the order.", next.slug);
+  const plainBefore = wasQuantity - rows.reduce((n, r) => n + r.units, 0);
+  if (required && next.quantity - units > plainBefore) throw new StockError("invalid", "This product needs its extras filled in, so plain ones can’t be added.", next.slug);
+  return left.filter((r) => r.units > 0);
 }
 
 /**
@@ -886,12 +973,14 @@ export async function editReservedOrder(
   db: D1Database,
   orderId: string,
   next: readonly ReserveLineInput[],
+  /** Needed only when a piece being added has a typed add-on. */
+  sealKeys?: { sealer: Sealer },
 ): Promise<{ subtotalCents: number; discountCents: number; totalCents: number; lines: ReservedOrder["lines"] }> {
   if (!isOrderId(orderId)) throw new StockError("invalid", "Unknown order.");
   const current = await db
-    .prepare("SELECT status, discount_cents, discount_lines, shipping_quote_cents, vat_rate_bps, vat_mode, tip_cents, tip_max_pct, tender_cents, vat_country, vat_std_bps, vat_reverse, stock_location_id, channel FROM orders WHERE id = ?1")
+    .prepare("SELECT status, discount_cents, discount_lines, shipping_quote_cents, vat_rate_bps, vat_mode, tip_cents, tip_max_pct, tender_cents, vat_country, vat_std_bps, vat_reverse, stock_location_id, channel, deposit_cents FROM orders WHERE id = ?1")
     .bind(orderId)
-    .first<{ status: string; discount_cents: number | null; discount_lines: string | null; shipping_quote_cents: number | null; vat_rate_bps: number | null; vat_mode: string | null; tip_cents: number | null; tip_max_pct: number | null; tender_cents: number; vat_country: string | null; vat_std_bps: number | null; vat_reverse: number; stock_location_id: number | null; channel: string | null }>();
+    .first<{ status: string; discount_cents: number | null; discount_lines: string | null; shipping_quote_cents: number | null; vat_rate_bps: number | null; vat_mode: string | null; tip_cents: number | null; tip_max_pct: number | null; tender_cents: number; vat_country: string | null; vat_std_bps: number | null; vat_reverse: number; stock_location_id: number | null; channel: string | null; deposit_cents: number | null }>();
   if (!current || current.status !== "reserved") throw new StockError("invalid", "Only order requests that haven't been invoiced can be edited.");
   // The till only sells what can be handed over, at the prices it showed (core/pos.ts).
   if (current.channel === "pos") throw new StockError("invalid", "A counter sale can't be edited. Cancel it at the till and ring it up again.");
@@ -904,8 +993,9 @@ export async function editReservedOrder(
   const { results: old } = await db.prepare("SELECT slug, quantity, backorder_qty, backorder_owed, backorder_date, break_cents, unit_price_cents, chosen_amount, chosen_unit, chosen_min, chosen_max, vat_rate_bps, line_cents FROM order_lines WHERE order_id = ?1").bind(orderId).all<OldLine>();
   const oldLine = new Map((old ?? []).map((l) => [l.slug, l]));
   const recorded = await orderComponents(db, orderId);
+  const rows = (await orderAddons(db, [orderId])).get(orderId) ?? [];
   // Staff never send a chosen amount: a kept line keeps the buyer's price (and its record), a new one is priced as today.
-  const lines = (await pricedLines(db, next.map((l) => ({ slug: l.slug, quantity: l.quantity })), new Set(next.filter((l) => l.quantity <= (oldLine.get(l.slug)?.quantity ?? 0)).map((l) => l.slug)))).map((l) => {
+  const lines = (await pricedLines(db, next.map((l) => ({ slug: l.slug, quantity: l.quantity, addons: oldLine.has(l.slug) ? null : l.addons ?? [] })), new Set(next.filter((l) => l.quantity <= (oldLine.get(l.slug)?.quantity ?? 0)).map((l) => l.slug)))).map((l) => {
     const keep = oldLine.get(l.slug);
     if (!keep) return l;
     // More of a bundle line is only possible while the bundle still holds what the line recorded.
@@ -919,12 +1009,30 @@ export async function editReservedOrder(
     // A kept bundle line keeps the items it was ordered with, whatever the bundle holds today.
     return { ...l, unitPriceCents: keep.unit_price_cents, lineCents: keep.unit_price_cents * l.quantity, chosen, components: had };
   });
-  const subtotalCents = lines.reduce((n, l) => n + l.lineCents, 0);
+  // The add-ons a kept line still has: the ones it was ordered with, at the price they were ordered at.
+  const products = await getProducts(db, lines.map((l) => l.slug));
+  const kept = new Map<string, OrderAddons[]>();
+  for (const l of lines) {
+    const was = oldLine.get(l.slug);
+    if (!was) continue;
+    const product = products.get(splitKey(l.slug).slug), want = next.find((x) => x.slug === l.slug)!;
+    // More pieces of a line already on the order, with answers of their own at today's prices.
+    const sets = (want.addons ?? []).filter((a) => Object.keys(a.picks).length);
+    const units = sets.reduce((n, a) => n + a.units, 0);
+    const more = sets.length && product ? resolveLine(product, units, sets) : null;
+    if (more && !more.ok) throw new StockError("addons", more.error, l.slug);
+    const left = keptAddons(rows.filter((r) => r.line_slug === l.slug), { slug: l.slug, quantity: l.quantity - units, keep: want.keep }, was.quantity, needsAddons(product ?? {}));
+    kept.set(l.slug, left);
+    l.addonCents = left.reduce((n, r) => n + r.units * r.unitCents, 0) + (more?.cents ?? 0);
+    if (more) Object.assign(l, { addons: more.addons, addonsFrom: { addonsRaw: product!.addonsRaw, priceUnit: product!.priceUnit } });
+  }
+  const productCents = lines.reduce((n, l) => n + l.lineCents, 0);
+  const subtotalCents = productCents + lines.reduce((n, l) => n + l.addonCents, 0);
   // A gift card is never discounted and carries no VAT (core/placeOrder.ts pickDiscounts).
-  const goodsCents = lines.map((l) => (l.giftCard ? 0 : l.lineCents));
-  const discountCents = Math.min(current.discount_cents ?? 0, goodsCents.reduce((a, b) => a + b, 0));
-  const kept = parseOrderDiscounts(current.discount_lines);
-  const discountRows = kept && capDiscounts(kept, discountCents);
+  const goodsCents = lines.map((l) => (l.giftCard ? 0 : l.lineCents + l.addonCents));
+  const discountCents = Math.min(current.discount_cents ?? 0, lines.reduce((n, l) => n + (l.giftCard ? 0 : l.lineCents), 0));
+  const keptDiscounts = parseOrderDiscounts(current.discount_lines);
+  const discountRows = keptDiscounts && capDiscounts(keptDiscounts, discountCents);
   // The buyer's tip stays, but never above its cap on the edited goods.
   const tipCents = current.tip_max_pct ? Math.min(current.tip_cents ?? 0, tipCap(subtotalCents - discountCents, current.tip_max_pct)) : 0;
   // A kept line keeps its price-rule saving, in proportion when fewer are left.
@@ -935,8 +1043,20 @@ export async function editReservedOrder(
   // The rates the order was sold at, and reverse charge if it was sold under it. A line being added gets its product's rate.
   const sold = stampedTerms(current, old ?? []);
   const terms = sold && await extendTerms(db, sold, lines.map((l) => l.slug));
-  const tax = terms && orderTax(terms, lines.map((l) => ({ slug: l.slug, cents: l.giftCard ? 0 : l.lineCents, breakCents: breakOf(l) })), discountCents, current.shipping_quote_cents ?? 0);
+  const tax = terms && orderTax(terms, lines.map((l) => ({ slug: l.slug, cents: l.giftCard ? 0 : l.lineCents, breakCents: breakOf(l), extraCents: l.addonCents })), discountCents, current.shipping_quote_cents ?? 0);
   const totalCents = subtotalCents - discountCents - (tax?.reliefCents ?? 0) + tipCents;
+  // Paid in two: the deposit follows the new lines, each at the percentage it was sold with. When it no longer makes
+  // sense (the pre-order was taken off, or what is left is too small), the order is paid at once.
+  let deposit: { cents: number; pcts: DepositPcts } | null = null;
+  if (current.deposit_cents != null) {
+    const sold = JSON.parse((await db.prepare("SELECT pcts FROM order_balances WHERE order_id = ?1").bind(orderId).first<{ pcts: string }>())?.pcts ?? "{}") as DepositPcts;
+    const today = depositPcts(products, lines);
+    if (today || lines.every((l) => oldLine.has(l.slug))) {
+      const pcts = Object.fromEntries(lines.flatMap((l) => { const pct = oldLine.has(l.slug) ? sold[l.slug] : today?.[l.slug]; return pct ? [[l.slug, pct]] : []; }));
+      const cents = depositCents(orderTax(terms ?? NO_TAX, lines.map((l) => ({ slug: l.slug, cents: l.lineCents, breakCents: breakOf(l), extraCents: l.addonCents })), discountCents, 0).lines, pcts);
+      if (cents !== null) deposit = { cents, pcts };
+    }
+  }
   // New lines, same rate and mode: restamp the VAT of the edited shape (the
   // invoice stamps it again with the shipping it actually sends).
   const vat = tax ? tax : current.vat_mode === 'exclusive'
@@ -951,8 +1071,10 @@ export async function editReservedOrder(
     restockOrder(db, orderId, now),
     orderDone(db),
     db.prepare("DELETE FROM order_line_components WHERE order_id = ?1").bind(orderId),
+    db.prepare("DELETE FROM order_line_addons WHERE order_id = ?1").bind(orderId),
     db.prepare("DELETE FROM order_lines WHERE order_id = ?1").bind(orderId),
   ];
+  let addonRows = Math.max(0, ...rows.map((r) => r.n));
   for (const line of lines) {
     const before = oldLine.get(line.slug);
     statements.push(
@@ -960,20 +1082,26 @@ export async function editReservedOrder(
         before && { qty: before.backorder_qty, owed: before.backorder_owed, date: before.backorder_date }, current.stock_location_id),
       ...(line.components.length && !oldLine.has(line.slug) ? [bundleGuard(db, line.slug, line.components)] : []),
       ...componentStatements(db, orderId, line.slug, line.components),
+      ...(kept.get(line.slug) ?? []).map((r) => insertAddonRow(db, orderId, r)),
+      ...(line.addonsFrom ? [addonGuard(db, splitKey(line.slug).slug, line.addonsFrom)] : []),
     );
+    for (const a of line.addons) statements.push(insertAddonRow(db, orderId, await sealedAddons(sealKeys ?? null, orderId, ++addonRows, line.slug, a)));
   }
   statements.push(...takeAllStock(db, orderId, lines, now, current.stock_location_id));
   statements.push(
     db.prepare("UPDATE orders SET subtotal_cents = ?2, discount_cents = ?3, total_cents = ?4, vat_rate_bps = ?5, vat_cents = ?6, tip_cents = ?7 WHERE id = ?1")
       .bind(orderId, subtotalCents, discountCents, totalCents, vat.rateBps, vat.vatCents, tipCents),
     ...(terms && tax ? taxStatements(db, orderId, terms, tax) : []),
-    db.prepare("UPDATE discount_redemptions SET amount_cents = MIN(amount_cents, ?2) WHERE order_id = ?1").bind(orderId, subtotalCents),
+    ...(current.deposit_cents == null ? [] : deposit
+      ? [db.prepare("UPDATE orders SET deposit_cents = ?2 WHERE id = ?1").bind(orderId, deposit.cents), db.prepare("UPDATE order_balances SET pcts = ?2 WHERE order_id = ?1").bind(orderId, JSON.stringify(deposit.pcts))]
+      : [db.prepare("UPDATE orders SET deposit_cents = NULL, balance_open = 0 WHERE id = ?1").bind(orderId), db.prepare("DELETE FROM order_balances WHERE order_id = ?1").bind(orderId)]),
+    db.prepare("UPDATE discount_redemptions SET amount_cents = MIN(amount_cents, ?2) WHERE order_id = ?1").bind(orderId, productCents),
     htmlCacheBump(db),
   );
   // The order's discount rows and each redemption's amount follow the new cap. A discount cut to nothing keeps its use.
   if (discountRows) {
     statements.push(db.prepare("UPDATE orders SET discount_lines = ?2 WHERE id = ?1").bind(orderId, JSON.stringify(discountRows)));
-    for (const d of kept!) {
+    for (const d of keptDiscounts!) {
       if (d.id === null) continue;
       statements.push(db.prepare("UPDATE discount_redemptions SET amount_cents = ?3 WHERE order_id = ?1 AND discount_id = ?2")
         .bind(orderId, d.id, discountRows.find((x) => x.id === d.id)?.amountCents ?? 0));
@@ -984,6 +1112,9 @@ export async function editReservedOrder(
   try {
     await db.batch(statements);
   } catch (error) {
+    if (String(error instanceof Error ? error.message : error).includes("addons_changed")) {
+      throw new StockError("price_changed", "The extras of a product changed meanwhile. Try again.");
+    }
     if (String(error instanceof Error ? error.message : error).includes("bundle_changed")) {
       throw new StockError("price_changed", "The contents of a bundle changed meanwhile. Try again.");
     }
@@ -991,7 +1122,14 @@ export async function editReservedOrder(
       throw new StockError("invalid", "The order moved on meanwhile (invoiced or closed), so it can't be edited.");
     }
     const guard = readGuardFailure(error);
-    if (guard.failed) throw new StockError("unavailable", "Not enough stock for this change.", lineOf(lines, guard.slug));
+    if (guard.failed) {
+      const need = new Map<string, number>();
+      for (const s of lines.flatMap((l) => lineStock(l))) need.set(s.slug, (need.get(s.slug) ?? 0) + s.quantity);
+      const failed = lineOf(lines, guard.slug);
+      const items = lines.filter((l) => l.slug === failed).flatMap((l) => lineStock(l)).map((s) => s.slug);
+      const far = current.stock_location_id === null && failed ? await farFromOrder(db, orderId, need, failed, items).catch(() => null) : null;
+      throw far ?? new StockError("unavailable", "Not enough stock for this change.", failed);
+    }
     throw error;
   }
   return { subtotalCents, discountCents, totalCents, lines };

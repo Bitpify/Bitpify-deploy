@@ -2,6 +2,7 @@
 // Copyright (C) 2026 MrCryptHODL, trading as Bitpify.com, and the Bitpify contributors.
 
 /** @jsxImportSource hono/jsx */
+import { linesIn } from '../core/lineText';
 import { exchangeLinks } from '../lib/exchanges';
 import { Hono } from 'hono';
 import { raw } from 'hono/html';
@@ -16,7 +17,7 @@ import { randomToken, sha256Hex, timingSafeEqual } from '../lib/crypto';
 import { hashPassword, newId, verifyPassword, DUMMY_HASH, needsRehash } from '../lib/crypto';
 import { emailChangeEmail, loginCodeEmail, resetEmail, sendMail, verifyEmail, accountExistsEmail, securityNoticeEmail } from '../lib/mail';
 import { subscribe, subscriberStatus, unsubscribe } from '../lib/newsletter';
-import { addEvent, checkOrderToken, erasePii, getLines, getOrder, invoiceTotal, ORDER_SELECT, refreshFromBtcpay } from '../lib/orders';
+import { addEvent, orderLink, orderToken, checkOrderToken, erasePii, getLines, getOrder, invoiceTotal, ORDER_SELECT, refreshFromBtcpay } from '../lib/orders';
 import { changeView, owedCents, refreshChange } from '../lib/orderEdits';
 import { listRefunds, refundedCents } from '../lib/refunds';
 import { maybeRefreshTracking } from '../lib/tracking';
@@ -42,8 +43,13 @@ import { notifyOwner } from '../core/notify';
 import { BREACHED_MESSAGE, passwordBreached } from '../lib/pwned';
 import { act, cancelForCustomer, openSubPii, payRenewal, schedule, withItems, type SubAction, type Subscription } from '../lib/subscriptions';
 import { SubBadge } from '../views/subscriptions';
-import { t, tj } from '../i18n/index.ts';
+import { contentLang, contentShowsMachine, t, tj } from '../i18n/index.ts';
 import { orderDiscounts } from '../core/discounts';
+import { payBalance, refreshBalance } from '../lib/balances';
+import { awaitsBalance, balanceCents } from '../core/deposits';
+import { resolvePicks, type Picks } from '../core/addons';
+import { againAddons } from '../lib/addons';
+import { splitKey } from '../core/catalog';
 
 const acc = new Hono<AppEnv>();
 
@@ -525,13 +531,22 @@ acc.post('/account/reset/:token', async (c) => {
 async function buyAgainLines(db: D1Database, orderId: string) {
   const [lines, products, stock, backorder] = await Promise.all([getLines(db, orderId), loadProducts(db, { status: 'active' }), readAllStock(db), readBackorderDates(db)]);
   const live = new Set(products.flatMap((p) => (p.variants.length ? p.variants.map((v) => v.key) : [p.slug])));
-  const add: { key: string; qty: number }[] = [];
+  const add: { slug: string; quantity: number; addons?: Picks }[] = [];
   let skipped = 0;
   for (const l of lines) {
     const onBackorder = backorder[l.slug] >= today();
     const left = stock[l.slug];
     if (!live.has(l.slug) || (left === 0 && !onBackorder)) { skipped++; continue; }
-    add.push({ key: l.slug, qty: Math.min(l.quantity, LIMITS.maxPerPiece, onBackorder ? LIMITS.maxPerPiece : left ?? LIMITS.maxPerPiece) });
+    // The same add-ons again, each set as its own cart line. Left out when one is gone, or what was typed was erased.
+    const p = products.find((x) => x.slug === splitKey(l.slug).slug)!;
+    let room = Math.min(l.quantity, LIMITS.maxPerPiece, onBackorder ? LIMITS.maxPerPiece : left ?? LIMITS.maxPerPiece);
+    const sets = againAddons(l);
+    if (!sets || sets.some((x) => !resolvePicks(p, x.picks).ok)) { skipped++; continue; }
+    for (const x of sets) {
+      const quantity = Math.min(x.units, room);
+      if (quantity > 0) add.push({ slug: l.slug, quantity, ...(Object.keys(x.picks).length ? { addons: x.picks } : {}) });
+      room -= quantity;
+    }
   }
   return { add, skipped };
 }
@@ -615,11 +630,11 @@ acc.get('/account/orders/:id', requireCustomer, async (c) => {
       <a href="/account" class="muted">{t('← All orders')}</a>
       {again.add.length ? (
         <div style="margin-top:10px">
-          <button class="btn" type="button" data-buy-again={again.add.map((l) => `${l.key}~${l.qty}`).join(',')} data-max={String(LIMITS.maxPerPiece)}>{t('Buy again')}</button>
+          <button class="btn" type="button" data-buy-again={JSON.stringify(again.add)} data-max={String(LIMITS.maxPerPiece)}>{t('Buy again')}</button>
           {again.skipped ? <span class="muted" style="margin-left:10px">{again.skipped === 1 ? t('1 item is no longer available and will be left out.') : t('{n} items are no longer available and will be left out.', { n: again.skipped })}</span> : null}
         </div>
       ) : null}
-      <div style="margin-top:10px"><OrderStatusView o={o} lines={await getLines(c.env.DB, o.id)} s={c.var.settings} parcels={await listShipments(c.env.DB, o.id)} digital={await digitalBlock(c.env, o.id, 'owner')} reviewLinks={await orderReviewLinks(c, o)} pickup={await pickupFor(c.env.DB, o)} exchange={await exchangeLinks(c.env.DB, o.id)} change={extra.change} owed={owedCents(o, refundedCents(await listRefunds(c.env.DB, o.id)))} full /></div>
+      <div style="margin-top:10px"><OrderStatusView o={o} lines={await linesIn(c.env.DB, await getLines(c.env.DB, o.id), contentLang(), !contentShowsMachine())} s={c.var.settings} parcels={await listShipments(c.env.DB, o.id)} digital={await digitalBlock(c.env, o.id, 'owner')} reviewLinks={await orderReviewLinks(c, o)} pickup={await pickupFor(c.env.DB, o)} exchange={await exchangeLinks(c.env.DB, o.id)} change={extra.change} owed={owedCents(o, refundedCents(await listRefunds(c.env.DB, o.id)))} payRest={extra.payRest} full /></div>
       {o.status === 'shipped' && o.delivery !== 'digital' && (o.shipping_kind !== 'pickup' || o.delivered_at) ? await ReturnRequest(c, o.id, creditOn(c.var.settings) || !!o.tender_cents) : null}
     </AccountShell>
   ), { heading: t('My account') });
@@ -673,7 +688,11 @@ acc.post('/account/orders/:id/return', requireCustomer, async (c) => {
 /** A change of items waiting for the buyer's payment (lib/orderEdits.ts), its invoice re-read first. */
 async function orderChange(c: Context<AppEnv>, orderId: string) {
   await refreshChange(c.env, c.var.settings, orderId);
-  return { change: await changeView(c.env.DB, orderId) };
+  const o = await getOrder(c.env.DB, orderId);
+  if (!o || !awaitsBalance(o)) return { change: await changeView(c.env.DB, orderId), payRest: null };
+  await refreshBalance(c.env, c.var.settings, orderId);
+  // The order page's own signed address (lib/orders.ts orderLink), so it works for guests and accounts alike.
+  return { change: null, payRest: `/account/order/${orderId}/pay-rest?t=${await orderToken(c.env, orderId)}` };
 }
 
 /** Signed review links for a delivered order, while reviews are on (lib/reviews.ts). */
@@ -693,11 +712,13 @@ acc.get('/account/order/:id', async (c) => {
   const extra = await orderChange(c, o.id);
   o = (await getOrder(c.env.DB, o.id))!;
   o = await maybeRefreshTracking(c.env, o);
-  c.header('referrer-policy', 'no-referrer');
+  // The address holds the order's token: never sent to another site. This site's own form (Pay the rest) needs its
+  // Origin, which 'no-referrer' takes away.
+  c.header('referrer-policy', 'same-origin');
   const cu = c.var.customer;
   return page(c, t('Order {id}', { id: o.id }), (
     <div class="page">
-      <OrderStatusView o={o} lines={await getLines(c.env.DB, o.id)} s={c.var.settings} parcels={await listShipments(c.env.DB, o.id)} digital={await digitalBlock(c.env, o.id, 'guest')} reviewLinks={await orderReviewLinks(c, o)} pickup={await pickupFor(c.env.DB, o)} exchange={await exchangeLinks(c.env.DB, o.id)} change={extra.change} owed={owedCents(o, refundedCents(await listRefunds(c.env.DB, o.id)))} />
+      <OrderStatusView o={o} lines={await linesIn(c.env.DB, await getLines(c.env.DB, o.id), contentLang(), !contentShowsMachine())} s={c.var.settings} parcels={await listShipments(c.env.DB, o.id)} digital={await digitalBlock(c.env, o.id, 'guest')} reviewLinks={await orderReviewLinks(c, o)} pickup={await pickupFor(c.env.DB, o)} exchange={await exchangeLinks(c.env.DB, o.id)} change={extra.change} owed={owedCents(o, refundedCents(await listRefunds(c.env.DB, o.id)))} payRest={extra.payRest} />
       {!cu && !o.pii_erased_at ? (
         <div class="card" style="margin-top:16px">
           <div class="spread">
@@ -708,6 +729,34 @@ acc.get('/account/order/:id', async (c) => {
       ) : null}
     </div>
   ), { heading: t('Order status'), intro: t('Bookmark this page — it updates as your order moves.') });
+});
+
+/** The rest of a pre-order paid with a deposit (lib/balances.ts): straight to the payment page. The link's token says whose order it is. */
+/** Opened again later (a reload, the back button): the order page says where things are. */
+acc.get('/account/order/:id/pay-rest', async (c) => {
+  const id = c.req.param('id');
+  return (await checkOrderToken(c.env, id, c.req.query('t'))) ? c.redirect(await orderLink(c.env, id), 303) : c.notFound();
+});
+acc.post('/account/order/:id/pay-rest', async (c) => {
+  const id = c.req.param('id');
+  if (!(await checkOrderToken(c.env, id, c.req.query('t')))) return c.notFound();
+  const o = await getOrder(c.env.DB, id);
+  if (!o) return c.notFound();
+  const r = await payBalance(c.env, c.var.settings, o);
+  if (r.ok) {
+    // A page that goes on by itself, not a redirect: a form may only lead to this site (lib/csp.ts, form-action), and a
+    // redirect to the payment app counts as the form's.
+    c.header('refresh', `0; url=${r.url}`);
+    c.header('referrer-policy', 'no-referrer');
+    return page(c, t('Pay the rest'), <div class="page-narrow card empty"><a class="btn btn-primary btn-lg" href={r.url} rel="noreferrer">{t('Continue to the payment page')}</a></div>, { heading: t('Pay the rest'), intro: t('Order {id}', { id }) });
+  }
+  const said = {
+    nothing: ['ok', t('Nothing is left to pay on this order.')], processing: ['ok', t('We’ve seen your payment. It counts once the Bitcoin network confirms it.')],
+    held: ['ok', t('The shop has to confirm this payment first. We’ll email you the link when it does.')], busy: ['err', t('Your invoice is being made. Try again in a few seconds.')],
+    app: ['err', t('The payment page can’t be opened right now. Try again in a few minutes, or write to {email}.', { email: c.var.settings.contact_email })],
+  }[r.why] as ['ok' | 'err', string];
+  flash(c, said[0], said[1]);
+  return c.redirect(await orderLink(c.env, id), 303);
 });
 
 // ── Addresses ────────────────────────────────────────────────────────────
@@ -1119,12 +1168,12 @@ acc.post('/account/data', requireCustomer, async (c) => {
       next_renewal: x.next_at ? new Date(x.next_at).toISOString() : null, orders_made: x.cycles + 1, deliver_to: await openSubPii(x),
     }))),
     orders: await Promise.all(orders.map(async (o) => ({
-      id: o.id, placed: o.created_at, status: o.status, currency: o.currency, ...(o.tender_cents ? { paid_from_balance_cents: o.tender_cents } : {}), total_cents: o.total_cents, subtotal_cents: o.subtotal_cents, discount_cents: o.discount_cents, discounts: orderDiscounts(o), tip_cents: o.tip_cents, ...(o.vat_relief_cents ? { vat_taken_off_cents: o.vat_relief_cents } : {}),
+      id: o.id, placed: o.created_at, status: o.status, currency: o.currency, ...(o.tender_cents ? { paid_from_balance_cents: o.tender_cents } : {}), ...(o.deposit_cents != null ? { deposit_cents: o.deposit_cents, still_to_pay_cents: balanceCents(o) } : {}), total_cents: o.total_cents, subtotal_cents: o.subtotal_cents, discount_cents: o.discount_cents, discounts: orderDiscounts(o), tip_cents: o.tip_cents, ...(o.vat_relief_cents ? { vat_taken_off_cents: o.vat_relief_cents } : {}),
       shipping_to: o.pii_erased_at ? null : { name: o.buyer_name, address: o.buyer_address, city: o.buyer_city, postal_code: o.buyer_postal_code, country: o.buyer_country, phone: o.buyer_phone },
       ...(o.buyer_company || o.buyer_vat_id ? { company: o.buyer_company, vat_number: o.buyer_vat_id } : {}),
       note: o.pii_erased_at ? null : o.buyer_note,
       tracking: o.tracking_number ? { carrier: o.tracking_carrier, number: o.tracking_number } : null,
-      items: (await getLines(c.env.DB, o.id)).map((l) => ({ product: l.slug, quantity: l.quantity, unit_price_cents: l.unit_price_cents, ...(l.backorder_qty ? { backorder_quantity: l.backorder_qty, backorder_date: l.backorder_date } : {}), ...(l.chosen_amount != null ? { chosen_amount: l.chosen_amount, chosen_unit: l.chosen_unit === 'btc' ? 'sats' : 'minor' } : {}) })),
+      items: (await getLines(c.env.DB, o.id)).map((l) => ({ product: l.slug, quantity: l.quantity, unit_price_cents: l.unit_price_cents, ...(l.backorder_qty ? { backorder_quantity: l.backorder_qty, backorder_date: l.backorder_date } : {}), ...(l.chosen_amount != null ? { chosen_amount: l.chosen_amount, chosen_unit: l.chosen_unit === 'btc' ? 'sats' : 'minor' } : {}), ...(l.addons ? { addon_cents: l.addon_cents, addons: l.addons.map((a) => ({ quantity: a.units, items: a.items.map((i) => ({ name: i.name, choice: i.choice ?? null, text: i.text ? a.texts?.[i.id] ?? null : null, unit_cents: i.cents })) })) } : {}) })),
       personal_data_erased: !!o.pii_erased_at,
     }))),
   };
@@ -1190,6 +1239,7 @@ acc.get('/account/subscriptions', requireCustomer, async (c) => {
                 <div class="spread" style="align-items:flex-start;gap:12px">
                   <div>
                     <div class="strong">{x.quantity} × {x.item_name}</div>
+                    {x.extras.map((e) => <div class="muted">{e}</div>)}
                     <div class="muted">{schedule(x)}{x.discount_pct ? `, ${x.discount_pct}% off each delivery` : ''}</div>
                   </div>
                   <SubBadge status={x.status} reason={x.pause_reason} />

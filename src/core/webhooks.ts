@@ -6,9 +6,11 @@
  * and when a failed delivery is retried. Payloads carry no buyer name, phone or address. An endpoint the owner
  * ticked "include the buyer's email" for also gets the email, added when the event is sent (lib/webhooks.ts).
  */
+import { addonsJson, type OrderAddons } from './addons.ts';
 export const WEBHOOK_EVENTS = {
   'order.created': 'A new order request was placed',
-  'order.paid': 'An order was paid',
+  'order.deposit_paid': 'The deposit of a pre-order was paid (nothing ships until order.paid)',
+  'order.paid': 'An order was paid in full',
   'order.shipped': 'An order was fully shipped',
   'order.cancelled': 'An order was cancelled',
   'order.expired': 'An unpaid order expired',
@@ -60,9 +62,9 @@ export async function signWebhook(secret: string, tSeconds: number, body: string
 /** Delay before attempt number `attempts + 1`, or null when the delivery has used all its attempts. */
 export const retryDelay = (attempts: number): number | null => (attempts >= 1 && attempts <= RETRY_DELAYS_MS.length ? RETRY_DELAYS_MS[attempts - 1] : null);
 
-export type OrderRow = { id: string; status: string; currency: string; total_cents: number; subtotal_cents: number | null; discount_cents: number | null; tip_cents?: number | null; tender_cents?: number | null; vat_relief_cents?: number | null; buyer_country: string | null; created_at: string };
+export type OrderRow = { id: string; status: string; currency: string; total_cents: number; subtotal_cents: number | null; discount_cents: number | null; tip_cents?: number | null; tender_cents?: number | null; vat_relief_cents?: number | null; deposit_cents?: number | null; balance_cents?: number; buyer_country: string | null; created_at: string };
 /** chosen_*: pay what you want (core/pwyw.ts), what the buyer chose for one item in chosen_unit's minor units. */
-export type LineRow = { slug: string; quantity: number; unit_price_cents: number; chosen_amount?: number | null; chosen_unit?: string | null; backorder_qty?: number; backorder_date?: string | null; components?: { slug: string; quantity: number }[] };
+export type LineRow = { slug: string; quantity: number; unit_price_cents: number; chosen_amount?: number | null; chosen_unit?: string | null; backorder_qty?: number; backorder_date?: string | null; components?: { slug: string; quantity: number }[]; addon_cents?: number; addons?: OrderAddons[] };
 
 /** The stored body of an event that is not about one order (subscription, review): ids and counts only, never a name, email or text. */
 export function eventBody(id: string, event: string, tSeconds: number, data: Record<string, unknown>) {
@@ -83,11 +85,15 @@ export function webhookBody(id: string, event: string, tSeconds: number, order: 
         ...(order.tender_cents ? { tender_cents: order.tender_cents } : {}),
         // Only under reverse charge with prices that include VAT: total_cents is after this came off.
         ...(order.vat_relief_cents ? { vat_relief_cents: order.vat_relief_cents } : {}),
+        // Only on an order paid in two (core/deposits.ts): what the first payment was for, and what is still to pay.
+        ...(order.deposit_cents != null ? { deposit_cents: order.deposit_cents, balance_due_cents: order.balance_cents ?? 0 } : {}),
         country: order.buyer_country ?? null, created_at: order.created_at,
         items: lines.map((l) => ({
           sku: l.slug, quantity: l.quantity, unit_price_cents: l.unit_price_cents,
           // A bundle line: what one unit held when it was ordered.
           ...(l.components?.length ? { components: l.components.map((x) => ({ sku: x.slug, quantity: x.quantity })) } : {}),
+          // What was added to it (core/addons.ts), on top of the unit price. Never the text a buyer typed: only that there is one.
+          ...(l.addons?.length ? { addon_cents: l.addon_cents ?? 0, addons: addonsJson(l.addons) } : {}),
           ...(l.chosen_amount != null ? { chosen_amount: l.chosen_amount, chosen_unit: l.chosen_unit === 'btc' ? 'sats' : 'minor' } : {}),
           ...(l.backorder_qty ? { backorder_quantity: l.backorder_qty, backorder_date: l.backorder_date } : {}),
         })),

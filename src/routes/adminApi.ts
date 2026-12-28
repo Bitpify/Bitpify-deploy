@@ -9,6 +9,9 @@
  * so a web page on another site cannot call it. There are no routes for settings, staff, secrets, customers, refunds,
  * store credit or gift cards, and order answers select no column that holds buyer data.
  */
+import { balanceCents, fullValue } from '../core/deposits';
+import { addonsJson, orderAddons, parseAddons } from '../core/addons';
+import { publishAtFor, scheduleError } from '../core/schedule';
 import { Hono, type Context } from 'hono';
 import type { AppEnv } from '../types';
 import { CURRENCY, getProduct, loadProducts, MAX_VARIANTS, purchaseKeys, SLUG_RE, splitKey, STOCK_KEY_RE, PRODUCT_STATUSES, type Product, type ProductStatus } from '../core/catalog';
@@ -158,13 +161,16 @@ function productJson(p: Product, custom: Record<string, string>, defs: readonly 
     ? { price_sats: sats, compare_at_price_sats: compareSats }
     : { price_cents: cents, compare_at_price_cents: compareCents });
   return {
-    slug: p.slug, name: p.name, status: p.status, kind: p.giftCard ? 'gift_card' : p.kind, description: p.description,
+    slug: p.slug, name: p.name, status: p.status, publish_at: p.publishAt ? new Date(p.publishAt).toISOString() : null, kind: p.giftCard ? 'gift_card' : p.kind, description: p.description,
     price_unit: btc ? 'btc' : 'currency', currency: CURRENCY,
     ...prices(p.priceCents, p.priceSats, p.compareAtCents, p.compareAtSats),
     // Only on a bundle: what one unit contains. Its stock is what the items allow.
     ...(p.bundle ? { bundle_items: p.bundle.items.map((i) => ({ key: i.key, quantity: i.quantity })) } : {}),
     pay_what_you_want: !!p.pwyw, barcode: p.barcode, vendor: p.vendor, product_type: p.productType, tags: p.tags,
     options: p.options.map((o) => o.name),
+    preorder_note: p.preorderNote || null, deposit_percent: p.depositPct || null,
+    // Read only here; set up in the admin. Prices are in the product's own price unit.
+    addons: parseAddons(p.addonsRaw).map(({ id, kind, name, required, price, max, choices }) => ({ id, kind, name, required, ...(kind === 'choice' ? { choices } : { price }), ...(kind === 'text' ? { max_length: max } : {}) })),
     variants: p.variants.map((v) => ({ id: v.id, key: v.key, title: v.title, sku: v.sku, barcode: v.barcode, ...prices(v.priceCents, v.priceSats, v.compareAtCents, v.compareAtSats) })),
     custom_fields: Object.fromEntries(defs.filter((d) => custom[d.key] !== undefined).map((d) => [d.key, d.type === 'yes_no' ? custom[d.key] === '1' : custom[d.key]])),
     updated_at: new Date(p.updatedAt).toISOString(),
@@ -191,7 +197,7 @@ api.get('/products/:slug', need('products:read'), async (c) => {
   return c.json({ product: productJson(p, await fieldValuesOf(c.env.DB, 'product', p.slug), await loadFieldDefs(c.env.DB, 'product')) });
 });
 
-const PRODUCT_KEYS = ['name', 'description', 'status', 'price_cents', 'compare_at_price_cents', 'custom_fields', 'variants', 'if_updated_at'];
+const PRODUCT_KEYS = ['name', 'description', 'status', 'publish_at', 'price_cents', 'compare_at_price_cents', 'custom_fields', 'variants', 'if_updated_at'];
 const VARIANT_KEYS = ['id', 'price_cents', 'compare_at_price_cents', 'sku', 'barcode'];
 const isPrice = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= MAX_PRICE_CENTS;
 const oneLine = (v: string) => v.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
@@ -225,6 +231,23 @@ function planProduct(p: Product, body: Record<string, unknown>, defs: readonly F
     if (!(PRODUCT_STATUSES as readonly unknown[]).includes(body.status)) return bad(`status is one of ${PRODUCT_STATUSES.join(', ')}.`);
     if (body.status !== p.status) { sets.push(['status', body.status as string]); changes.push(`status ${p.status} → ${body.status}`); }
   }
+  // When a draft goes live. Any other status drops the date, and so does putting a product back to draft (core/schedule.ts).
+  const status = (has(body, 'status') ? body.status : p.status) as ProductStatus;
+  let publishAt: number | null | undefined;
+  if (has(body, 'publish_at')) {
+    if (body.publish_at === null) publishAt = null;
+    else {
+      publishAt = typeof body.publish_at === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/.test(body.publish_at) ? Date.parse(body.publish_at) : NaN;
+      if (!Number.isFinite(publishAt)) return bad('publish_at is a time with its offset, like 2027-03-31T09:00:00Z, or null.');
+      const wrong = publishAt === p.publishAt ? null : scheduleError(publishAt);
+      if (wrong) return bad(`publish_at: ${wrong}`);
+      if (status !== 'draft') return bad('publish_at is for a draft: send "status": "draft" with it.');
+    }
+  }
+  const goesLive = publishAtFor(status, publishAt, p);
+  if (goesLive !== (p.publishAt ?? null)) { sets.push(['publish_at', goesLive]); changes.push(`publish_at ${p.publishAt ? new Date(p.publishAt).toISOString() : null} → ${goesLive ? new Date(goesLive).toISOString() : null}`); }
+  // A date that has passed but is not written down yet (core/catalog.ts publishDueProducts) must not outlive a new status.
+  else if (has(body, 'status') && sets.some(([k]) => k === 'status')) sets.push(['publish_at', goesLive]);
 
   const btc = p.priceUnit === 'btc';
   /** The two price columns of the product or of one variant: the new pair must still make sense together. */
@@ -423,21 +446,21 @@ api.patch('/inventory/:key', need('inventory:write'), async (c) => {
 // Named columns only. Buyer name, email, address, phone, note, tracking and receipt data are never selected.
 const ORDER_SQL = `SELECT o.id, o.status, o.currency, o.total_cents, o.subtotal_cents, o.discount_cents, COALESCE(o.tip_cents, 0) AS tip_cents, o.tender_cents,
     o.vat_cents, o.vat_rate_bps, o.vat_mode, o.vat_reverse, o.vat_relief_cents, o.vat_bands, COALESCE(o.shipping_kind, 'ship') AS shipping_kind, o.buyer_country, o.created_at, o.updated_at,
-    m.shipping_cents, m.invoice_total_cents
+    m.shipping_cents, m.invoice_total_cents, o.deposit_cents, o.balance_open, o.shipping_quote_cents
   FROM orders o LEFT JOIN cms_order_meta m ON m.order_id = o.id`;
 const ORDER_STATUSES = ['reserved', 'awaiting_payment', 'paid', 'shipped', 'cancelled', 'expired'];
 
 type OrderRow = {
   id: string; status: string; currency: string; total_cents: number; subtotal_cents: number | null; discount_cents: number | null; tip_cents: number; tender_cents: number | null;
   vat_cents: number | null; vat_rate_bps: number | null; vat_mode: string | null; vat_reverse: number; vat_relief_cents: number; vat_bands: string | null; shipping_kind: string; buyer_country: string | null; created_at: string; updated_at: string;
-  shipping_cents: number | null; invoice_total_cents: number | null;
+  shipping_cents: number | null; invoice_total_cents: number | null; deposit_cents: number | null; balance_open: number; shipping_quote_cents: number | null;
 };
-type LineRow = { order_id: string; slug: string; quantity: number; unit_price_cents: number; line_cents: number; variant_title: string | null; sku: string | null; backorder_qty: number; backorder_date: string | null };
+type LineRow = { order_id: string; slug: string; quantity: number; unit_price_cents: number; line_cents: number; addon_cents: number; variant_title: string | null; sku: string | null; backorder_qty: number; backorder_date: string | null };
 
 async function orderJson(db: D1Database, rows: OrderRow[]) {
   if (!rows.length) return [];
   const { results } = await db.prepare(
-    `SELECT l.order_id, l.slug, l.quantity, l.unit_price_cents, l.line_cents, l.variant_title, l.backorder_qty, l.backorder_date, v.sku
+    `SELECT l.order_id, l.slug, l.quantity, l.unit_price_cents, l.line_cents, l.addon_cents, l.variant_title, l.backorder_qty, l.backorder_date, v.sku
        FROM order_lines l
        LEFT JOIN product_variants v ON instr(l.slug, ':') > 0 AND v.product_slug = substr(l.slug, 1, instr(l.slug, ':') - 1) AND v.id = substr(l.slug, instr(l.slug, ':') + 1)
       WHERE l.order_id IN (SELECT value FROM json_each(?1)) ORDER BY l.order_id, l.slug`,
@@ -450,6 +473,7 @@ async function orderJson(db: D1Database, rows: OrderRow[]) {
     const list = parts.filter((x) => x.order_id === orderId && x.line_slug === line).map((x) => ({ key: x.slug, quantity: x.quantity }));
     return list.length ? { components: list } : {};
   };
+  const addons = await orderAddons(db, rows.map((r) => r.id));
   return rows.map((o) => ({
     id: o.id, status: o.status, currency: o.currency,
     subtotal_cents: o.subtotal_cents ?? o.total_cents, discount_cents: o.discount_cents ?? 0, tip_cents: o.tip_cents,
@@ -461,14 +485,18 @@ async function orderJson(db: D1Database, rows: OrderRow[]) {
     // Net and VAT per rate; null on orders from before they were stored.
     vat_rates: parseBands(o.vat_bands)?.map((b) => ({ rate_bps: b.rate, net_cents: b.net, vat_cents: b.vat })) ?? null,
     // What the buyer pays in all (as lib/orders.ts invoiceTotal), and the part of it paid from a balance.
-    amount_total_cents: o.invoice_total_cents != null ? o.invoice_total_cents + (o.tender_cents ?? 0) : o.total_cents + (o.shipping_cents ?? 0),
+    // On an order paid in two, all of it; what is still to pay is below.
+    amount_total_cents: o.deposit_cents != null && o.balance_open ? fullValue(o) : o.invoice_total_cents != null ? o.invoice_total_cents + (o.tender_cents ?? 0) : o.total_cents + (o.shipping_cents ?? 0),
     tender_cents: o.tender_cents ?? 0,
+    ...(o.deposit_cents != null ? { deposit_cents: o.deposit_cents, balance_due_cents: balanceCents(o) } : {}),
     country: o.buyer_country, created_at: o.created_at, updated_at: o.updated_at,
     items: results.filter((l) => l.order_id === o.id).map((l) => ({
       key: l.slug, sku: l.sku, title: l.variant_title, quantity: l.quantity, unit_price_cents: l.unit_price_cents, line_cents: l.line_cents,
       ...(l.backorder_qty ? { backorder_quantity: l.backorder_qty, backorder_date: l.backorder_date } : {}),
       // A bundle line: what one unit held when it was ordered.
       ...components(o.id, l.slug),
+      // What was added to the line, on top of line_cents. Never what the buyer typed.
+      ...(l.addon_cents || addons.get(o.id)?.some((a) => a.line_slug === l.slug) ? { addon_cents: l.addon_cents, addons: addonsJson((addons.get(o.id) ?? []).filter((a) => a.line_slug === l.slug)) } : {}),
     })),
   }));
 }

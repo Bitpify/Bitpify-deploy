@@ -25,6 +25,7 @@ import { OPTIONAL_ACK, PAY_INFO_PATH, PHONE_POLICY, REASSURANCE, STORE_NAME, TAG
 import { LIVE_RETENTION } from '../core/retentionPolicy';
 import { centsToSats, formatBtc, isRateExpired, satsToInput, type BtcRate } from '../lib/btcRate';
 import { centsToInput } from '../lib/util';
+import { publicAddons, type PublicAddon } from '../core/addons';
 import { PWYW_HARD_MAX, type PwywTerms, type TipSettings } from '../core/pwyw';
 import { Icon } from './ui';
 import type { SearchResult } from '../core/search';
@@ -50,7 +51,9 @@ export type ShopData = {
   /** By stock key: a slug, or `<slug>:<variant id>` for each variant. */
   /** Products with more than COMPACT_ABOVE variants, packed (shop.js unpacks them into `products`). */
   packed?: Record<string, PackedProduct>;
-  products: Record<string, { name: string; variant: string | null; options: string[] | null; product: string; priceCents: number; wasCents?: number; /** Exact price in sats when the product is priced in BTC. */ priceSats?: number; wasSats?: number; image: string; stock: number | null; /** Ship date when the item can be backordered (core/backorders.ts). */ backorder?: string; preorder?: string; /** Pay what you want (core/pwyw.ts): the bounds and suggestion, in the product's price unit. The server checks them again. */ pwyw?: PwywTerms }>;
+  products: Record<string, { name: string; variant: string | null; options: string[] | null; product: string; priceCents: number; wasCents?: number; /** Exact price in sats when the product is priced in BTC. */ priceSats?: number; wasSats?: number; image: string; stock: number | null; /** Ship date when the item can be backordered (core/backorders.ts). */ backorder?: string; preorder?: string; /** Percent of a pre-order paid at checkout (core/deposits.ts). */ deposit?: number; /** Pay what you want (core/pwyw.ts): the bounds and suggestion, in the product's price unit. The server checks them again. */ pwyw?: PwywTerms }>;
+  /** What can be added to a product (core/addons.ts), by its slug. */
+  addons?: Record<string, PublicAddon[]>;
 };
 
 export function shopData(products: readonly Product[], stock: Record<string, number | null>, rate: BtcRate | null, backorder: Record<string, string> = {}): ShopData {
@@ -62,10 +65,11 @@ export function shopData(products: readonly Product[], stock: Record<string, num
     invoiceHours: paymentPolicy.invoiceExpiryHours,
     // A BTC-priced product without a rate can't be bought, so the browser doesn't get it.
     products: Object.fromEntries(products.filter((p) => !p.unpriced && p.variants.length <= COMPACT_ABOVE).flatMap((p): [string, ShopData['products'][string]][] => (p.variants.length
-      ? p.variants.map((v) => [v.key, { name: p.name, variant: v.title, options: v.options, product: p.slug, priceCents: v.priceCents, ...(v.priceSats !== null ? { priceSats: v.priceSats } : {}), ...(saleOf(v.priceCents, v.compareAtCents) ? { wasCents: v.compareAtCents!, ...(v.compareAtSats !== null ? { wasSats: v.compareAtSats } : {}) } : {}), image: productImageUrl(v.image ?? p.image), stock: stock[v.key] ?? null, ...bo(v.key), ...(p.preorderNote ? { preorder: p.preorderNote } : {}) }])
-      : [[p.slug, { name: p.name, variant: null, options: null, product: p.slug, priceCents: p.priceCents, ...(p.priceSats !== null ? { priceSats: p.priceSats } : {}), ...(saleOf(p.priceCents, p.compareAtCents) ? { wasCents: p.compareAtCents!, ...(p.compareAtSats !== null ? { wasSats: p.compareAtSats } : {}) } : {}), image: productImageUrl(p.image), stock: stock[p.slug] ?? null, ...bo(p.slug), ...(p.preorderNote ? { preorder: p.preorderNote } : {}), ...(p.pwyw ? { pwyw: p.pwyw } : {}) }]]))),
+      ? p.variants.map((v) => [v.key, { name: p.name, variant: v.title, options: v.options, product: p.slug, priceCents: v.priceCents, ...(v.priceSats !== null ? { priceSats: v.priceSats } : {}), ...(saleOf(v.priceCents, v.compareAtCents) ? { wasCents: v.compareAtCents!, ...(v.compareAtSats !== null ? { wasSats: v.compareAtSats } : {}) } : {}), image: productImageUrl(v.image ?? p.image), stock: stock[v.key] ?? null, ...bo(v.key), ...(p.preorderNote ? { preorder: p.preorderNote, ...(p.depositPct ? { deposit: p.depositPct } : {}) } : {}) }])
+      : [[p.slug, { name: p.name, variant: null, options: null, product: p.slug, priceCents: p.priceCents, ...(p.priceSats !== null ? { priceSats: p.priceSats } : {}), ...(saleOf(p.priceCents, p.compareAtCents) ? { wasCents: p.compareAtCents!, ...(p.compareAtSats !== null ? { wasSats: p.compareAtSats } : {}) } : {}), image: productImageUrl(p.image), stock: stock[p.slug] ?? null, ...bo(p.slug), ...(p.preorderNote ? { preorder: p.preorderNote, ...(p.depositPct ? { deposit: p.depositPct } : {}) } : {}), ...(p.pwyw ? { pwyw: p.pwyw } : {}) }]]))),
  
     ...packedOf(products.filter((p) => !p.unpriced && p.variants.length > COMPACT_ABOVE), stock, backorder),
+    ...(products.some((p) => !p.unpriced && p.addons?.length) ? { addons: Object.fromEntries(products.filter((p) => !p.unpriced && p.addons?.length).map((p) => [p.slug, publicAddons(p)])) } : {}),
   };
 }
 
@@ -187,9 +191,9 @@ const FilterMenus: FC<{ facets: Facets; filters: Filters }> = ({ facets, filters
         const chosen = filters.options[o.name] ?? [];
         return (
           <details class="facet" name="facet">
-            <summary>{o.name}{chosen.length ? ` (${chosen.length})` : ''}</summary>
+            <summary>{o.label}{chosen.length ? ` (${chosen.length})` : ''}</summary>
             <div class="facet-panel">
-              {o.values.map((v) => <label class="check"><input type="checkbox" name={`o.${o.name}`} value={v} checked={chosen.includes(v)} /> {v}</label>)}
+              {o.values.map((v, i) => <label class="check"><input type="checkbox" name={`o.${o.name}`} value={v} checked={chosen.includes(v)} /> {o.labels[i]}</label>)}
               <button class="btn" type="submit">{t('Apply')}</button>
             </div>
           </details>
@@ -293,6 +297,45 @@ const PwywField: FC<{ t: PwywTerms }> = ({ t: w }) => (
 );
 
 /**
+ * What the buyer can add (core/addons.ts): engraving text, a choice, a paid extra. shop.js keeps the answers with the
+ * cart line; the server checks and prices them.
+ */
+const AddonFields: FC<{ p: Product }> = ({ p }) => {
+  const list = publicAddons(p);
+  if (!list.length || p.unpriced) return null;
+  const plus = (x: { priceCents: number; priceSats?: number }) => (x.priceCents || x.priceSats ? ` (+${x.priceSats !== undefined ? formatBtc(x.priceSats) : formatMoney(x.priceCents)})` : '');
+  return (
+    <fieldset class="addon-fields" data-addons>
+      <legend>{t('Extras')}</legend>
+      {list.map((a, i) => {
+        const id = `addon-${a.id}`, help = p.addons![i].help;
+        const about = [help || a.kind === 'text' ? `${id}-hint` : '', `addon-error-${a.id}`].filter(Boolean).join(' ');
+        const hint = [help, a.kind === 'text' ? t('Up to {n} characters.', { n: a.max }) : ''].filter(Boolean).join(' · ');
+        return (
+          <div class="field">
+            {a.kind === 'check' ? (
+              <label class="po-opt" for={id}><input id={id} type="checkbox" data-addon={a.id} aria-describedby={about} /><span>{a.name}{plus(a)}{a.required ? <span class="muted"> {t('(required)')}</span> : null}</span></label>
+            ) : (
+              <label for={id}>{a.name}{a.kind === 'text' ? plus(a) : ''} <span class="muted">{a.required ? t('(required)') : t('(optional)')}</span></label>
+            )}
+            {a.kind === 'text' ? <input id={id} type="text" autocomplete="off" maxlength={a.max * 2} data-addon={a.id} aria-describedby={about} /> : null}
+            {a.kind === 'choice' ? (
+              <select id={id} data-addon={a.id} aria-describedby={about}>
+                <option value="">{a.required ? t('Choose…') : t('None')}</option>
+                {a.choices.map((c) => <option value={c.id}>{c.label}{plus(c)}</option>)}
+              </select>
+            ) : null}
+            {hint ? <p class="hint" id={`${id}-hint`}>{hint}</p> : null}
+            <p class="field-error" id={`addon-error-${a.id}`} role="alert" hidden></p>
+          </div>
+        );
+      })}
+      <p class="hint strong" id="addons-total" role="status" aria-live="polite" hidden></p>
+    </fieldset>
+  );
+};
+
+/**
  * The variant a product page opens on: ?variant=<id> if it exists, else the
  * first one in stock, else the first.
  */
@@ -359,12 +402,12 @@ export const ProductPage: FC<{ contents?: BundleContent[]; p: Product; stock: Re
             <div class="buy-box">
               {p.options.map((o, i) => (
                 <fieldset class="variant-opt">
-                  <legend>{o.name}<span class="muted" data-opt-value={String(i)}>{v ? `: ${v.options[i]}` : ''}</span></legend>
+                  <legend>{o.label ?? o.name}<span class="muted" data-opt-value={String(i)}>{v ? `: ${o.valueLabels?.[o.values.indexOf(v.options[i])] ?? v.options[i]}` : ''}</span></legend>
                   <div class="opt-values">
-                    {o.values.map((val) => (
+                    {o.values.map((val, k) => (
                       <label class="opt-pill">
                         <input type="radio" name={`opt${i}`} value={val} checked={v?.options[i] === val} data-opt={String(i)} />
-                        <span>{val}</span>
+                        <span>{o.valueLabels?.[k] ?? val}</span>
                       </label>
                     ))}
                   </div>
@@ -381,6 +424,7 @@ export const ProductPage: FC<{ contents?: BundleContent[]; p: Product; stock: Re
                 </fieldset>
               ) : null}
               {p.pwyw && !p.unpriced ? <PwywField t={p.pwyw} /> : null}
+              <AddonFields p={p} />
               <div class="qty-row">
                 <label for="qty">{t('Quantity')}</label>
                 <div class="stepper">
@@ -394,7 +438,7 @@ export const ProductPage: FC<{ contents?: BundleContent[]; p: Product; stock: Re
                 <button type="button" class="btn sf-lg" data-add-to-cart={key} disabled={soldOut}>{t('Add to cart')}</button>
               </div>
               {backorder[p.slug] ? <p class="notice preorder-note backorder-note" id="backorder-note" hidden={!date}><b>{t('Backorder.')}</b> <span data-backorder-text>{date ? backorderText(stock, date) : ''}</span></p> : null}
-              {p.preorderNote ? <p class="notice preorder-note"><b>{t('Pre-order.')}</b> {t('{date}. You pay now; we ship when it is ready.', { date: p.preorderNote })}</p> : null}
+              {p.preorderNote ? <p class="notice preorder-note"><b>{t('Pre-order.')}</b> {p.depositPct ? t('{date}. Pay {percent}% now and the rest when it is ready, or everything now.', { date: p.preorderNote, percent: p.depositPct }) : t('{date}. You pay now; we ship when it is ready.', { date: p.preorderNote })}</p> : null}
               {p.kind === 'digital' ? <p class="hint digital-note"><b>{t('Digital download.')}</b> {p.licenseKeys ? t('Nothing ships: your download link and license key arrive by email once the payment confirms.') : t('Nothing ships: your download link arrives by email once the payment confirms.')}</p> : null}
               <p class="hint" id="add-status" role="status" aria-live="polite"></p>
               <p class="hint">{t('Buy now opens checkout. You pay an on-chain Bitcoin invoice; if it cannot be opened straight away, we email it and keep the items reserved.')}</p>
@@ -651,6 +695,12 @@ export const CheckoutPage: FC<{ siteKey: string; turnstileSkipped: boolean; paym
             </div>
           </div>
           <p class="hint" id="shipping-note">{t('Shipping is quoted with the invoice.')}</p>
+          {/* A pre-order that takes a deposit (core/deposits.ts); shop.js fills in what the server worked out. */}
+          <fieldset class="field pay-split" id="deposit-box" hidden>
+            <legend>{t('How to pay')}</legend>
+            <label class="po-opt"><input type="radio" name="paysplit" value="deposit" checked /><span><b id="deposit-now"></b><br /><span class="muted" id="deposit-later"></span></span></label>
+            <label class="po-opt"><input type="radio" name="paysplit" value="full" /><span id="deposit-full"></span></label>
+          </fieldset>
         </div>
       </section>
       <form id="order-form" class="card" novalidate>

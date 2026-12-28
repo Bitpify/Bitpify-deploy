@@ -12,6 +12,8 @@
 import type { D1Database, D1PreparedStatement } from '@cloudflare/workers-types';
 import { htmlCacheBump } from './htmlCacheVersion.ts';
 import { clearLevels } from './locations.ts';
+import { needsAddons } from './addons.ts';
+import { onSaleSql } from './schedule.ts';
 
 export const MAX_BUNDLE_ITEMS = 20;
 export const MAX_BUNDLE_ITEM_QTY = 100;
@@ -31,7 +33,7 @@ export type Component = { slug: string; quantity: number; name: string };
 const productOf = (col: string) => `substr(${col}, 1, instr(${col} || ':', ':') - 1)`;
 
 /** SQL over bundle_items `b` left-joined to its item's products row `p`: the item can be sold in a bundle now. */
-const ITEM_OK_SQL = `(p.slug IS NOT NULL AND p.status = 'active' AND p.kind <> 'digital' AND p.pwyw = 0 AND p.preorder_note = ''
+const ITEM_OK_SQL = `(p.slug IS NOT NULL AND ${onSaleSql('p')} AND p.kind <> 'digital' AND p.pwyw = 0 AND p.preorder_note = ''
   AND CASE WHEN instr(b.slug, ':') > 0
     THEN EXISTS (SELECT 1 FROM product_variants x WHERE x.product_slug = p.slug AND x.id = substr(b.slug, instr(b.slug, ':') + 1))
     ELSE NOT EXISTS (SELECT 1 FROM product_variants x WHERE x.product_slug = p.slug) END)`;
@@ -51,6 +53,22 @@ export async function readStockAt(db: D1Database, locationId: number): Promise<R
     db.prepare(`SELECT b.bundle_slug AS slug, MIN(CASE WHEN ${ITEM_OK_SQL} THEN COALESCE(s.qty, 0) / b.quantity ELSE 0 END) AS qty
       FROM bundle_items b LEFT JOIN products p ON p.slug = ${productOf('b.slug')}
       LEFT JOIN stock_levels s ON s.slug = b.slug AND s.location_id = ?1 GROUP BY b.bundle_slug`).bind(locationId),
+  ]);
+  return Object.fromEntries([...own.results, ...bundles.results].map((r) => [r.slug, r.qty]));
+}
+
+/**
+ * What an order (already written) can take now on top of what it holds, by stock key: only what can ship to its buyer
+ * (order_sources). Null in a shop without locations, where that is simply the stock. A bundle's figure is what its items allow.
+ */
+export async function readStockFor(db: D1Database, orderId: string): Promise<Record<string, number> | null> {
+  if (!(await db.prepare('SELECT 1 AS x FROM stock_locations LIMIT 1').first())) return null;
+  const mine = 'SELECT slug, SUM(qty) AS qty FROM order_sources WHERE order_id = ?1 GROUP BY slug';
+  const [own, bundles] = await db.batch<{ slug: string; qty: number }>([
+    db.prepare(mine).bind(orderId),
+    db.prepare(`SELECT b.bundle_slug AS slug, MIN(CASE WHEN ${ITEM_OK_SQL} THEN COALESCE(s.qty, 0) / b.quantity ELSE 0 END) AS qty
+      FROM bundle_items b LEFT JOIN products p ON p.slug = ${productOf('b.slug')}
+      LEFT JOIN (${mine}) s ON s.slug = b.slug GROUP BY b.bundle_slug`).bind(orderId),
   ]);
   return Object.fromEntries([...own.results, ...bundles.results].map((r) => [r.slug, r.qty]));
 }
@@ -132,7 +150,7 @@ export async function bundlesUsing(db: D1Database, productSlug: string): Promise
 
 export const bundleNames = (list: readonly { name: string }[]) => [...new Set(list.map((b) => `“${b.name}”`))].join(', ');
 
-type ItemRow = { slug: string; name: string; status: string; kind: string; pwyw: number; preorder_note: string; variants: number; hasVariant: number; bundle: number };
+type ItemRow = { slug: string; name: string; status: string; kind: string; pwyw: number; preorder_note: string; addons: string; variants: number; hasVariant: number; bundle: number };
 
 /**
  * Sets what a product contains (an empty list: it is an ordinary product again). A product that becomes a bundle
@@ -169,7 +187,7 @@ export async function saveBundle(db: D1Database, slug: string, input: readonly {
     const [itemSlug, variantId] = key.split(':');
     if (itemSlug === slug) return fail('A bundle can’t contain itself.');
     const i = await db.prepare(
-      `SELECT slug, name, status, kind, pwyw, preorder_note,
+      `SELECT slug, name, status, kind, pwyw, preorder_note, addons,
          (SELECT COUNT(*) FROM product_variants WHERE product_slug = ?1) AS variants,
          (SELECT COUNT(*) FROM product_variants WHERE product_slug = ?1 AND id = ?2) AS hasVariant,
          (SELECT COUNT(*) FROM bundle_items WHERE bundle_slug = ?1) AS bundle
@@ -181,6 +199,7 @@ export async function saveBundle(db: D1Database, slug: string, input: readonly {
     if (i.status !== 'active') return fail(`${i.name} is ${i.status === 'draft' ? 'a draft' : 'archived'}, so it can’t be in a bundle. Make it active first.`);
     if (i.kind === 'digital') return fail(`${i.name} is digital or a gift card, so it can’t be in a bundle.`);
     if (i.pwyw) return fail(`${i.name} is pay what you want, so it can’t be in a bundle.`);
+    if (needsAddons({ addonsRaw: i.addons })) return fail(`${i.name} has an add-on the buyer has to fill in, which nobody can do inside a bundle. Make it optional, or put it on the bundle instead.`);
     if (i.preorder_note) return fail(`${i.name} is a pre-order, so it can’t be in a bundle. Put the pre-order note on the bundle instead.`);
   }
 

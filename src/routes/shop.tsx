@@ -16,7 +16,7 @@ import { readShopStock } from '../core/stock';
 import { cartLines } from '../core/discounts';
 import { customerSegments, loadPriceRules, productOffers } from '../core/priceRules';
 import { relatedProducts } from '../core/related';
-import { SHOP_URL, STORE_DESCRIPTION } from '../core/store';
+import { SHOP_URL } from '../core/store';
 import { getBtcRate, type BtcRate } from '../lib/btcRate';
 import { serveMedia } from '../lib/media';
 import { skipTurnstile } from '../lib/devmode';
@@ -31,7 +31,7 @@ import { alternates, listedInLanguages } from '../i18n/routing.ts';
 import { grantStorefrontPass, hasStorefrontPass, passwordMatches, safeNext, storefrontPassword, upgradeStorefrontPassword } from '../lib/storefrontLock';
 import { PasswordPage } from '../views/password';
 import { abandonedReminder } from '../lib/email';
-import { adoptCheckout, checkoutForRecovery, openCheckoutPii, priceLines, type CheckoutLine } from '../lib/checkouts';
+import { adoptCheckout, checkoutForRecovery, openCheckoutPii, priceLines, savedLines } from '../lib/checkouts';
 import { EMAIL_RE, isEmail, now } from '../lib/util';
 import { announceReview, approvedReviews, deliveredOrderFor, ratingOf, reviewableOrder, reviewsOn, submitReview, withRatings } from '../lib/reviews';
 import { checkReviewToken, parseReview, reviewsLd } from '../core/reviews';
@@ -133,7 +133,7 @@ shop.get('/', async (c) => {
     <GroupSections group="home" ctx={ctx} />
     <ShopDataScript data={shopData(d.products, d.stock, d.rate, d.backorder)} />
   </>, {
-    description: STORE_DESCRIPTION, active: 'home', sections: true,
+    description: c.var.storeDescription, active: 'home', sections: true,
     jsonLd: [organizationLd({ name: c.var.settings.store_name, url: SHOP_URL, email: c.var.settings.contact_email || undefined }), websiteLd({ name: c.var.settings.store_name, url: SHOP_URL })],
   });
 });
@@ -163,7 +163,7 @@ shop.get('/shop', async (c) => {
   return page(c, pg.page > 1 ? t('Shop · Page {n}', { n: pg.page }) : t('Shop'), <>
     <GroupSections group="collection" ctx={{ ...ctx, main }} />
     <ShopDataScript data={shopData(d.products, d.stock, d.rate, d.backorder)} />
-  </>, { description: STORE_DESCRIPTION, active: 'shop', noindex: c.req.query('sort') !== undefined || filters.available || isNarrowed(filters), canonicalQuery: pg.page > 1 ? `?page=${pg.page}` : '', sections: true });
+  </>, { description: c.var.storeDescription, active: 'shop', noindex: c.req.query('sort') !== undefined || filters.available || isNarrowed(filters), canonicalQuery: pg.page > 1 ? `?page=${pg.page}` : '', sections: true });
 });
 
 shop.get('/collections', async (c) => {
@@ -173,7 +173,7 @@ shop.get('/collections', async (c) => {
     const list = collectionProducts(col, d.products, d.stock);
     return { c: col, count: list.length, image: col.image ?? list[0]?.image ?? null };
   });
-  return page(c, t('Collections'), <CollectionsPage items={items} />, { description: STORE_DESCRIPTION, active: 'shop' });
+  return page(c, t('Collections'), <CollectionsPage items={items} />, { description: c.var.storeDescription, active: 'shop' });
 });
 
 shop.get('/collections/all', (c) => c.redirect('/shop', 301));
@@ -219,7 +219,7 @@ shop.get('/collections/:handle', async (c) => {
     <ShopDataScript data={shopData(d.products, d.stock, d.rate, d.backorder)} />
   </>, {
     sections: true,
-    description: col.seoDescription || col.description.split('\n')[0]?.slice(0, 200) || STORE_DESCRIPTION,
+    description: col.seoDescription || col.description.split('\n')[0]?.slice(0, 200) || c.var.storeDescription,
     image: col.image ? `${SHOP_URL}${productImageUrl(col.image)}` : undefined,
     active: 'shop', noindex: c.req.query('sort') !== undefined || filters.available || isNarrowed(filters), canonicalQuery: pg.page > 1 ? `?page=${pg.page}` : '',
   });
@@ -364,7 +364,7 @@ async function productPage(c: Context<AppEnv>, attempt?: ReviewAttempt, status =
   const rel = d ? stock : await readShopStock(db, catalog);
   const relStock = rel.bySlug;
   const related = await withRatings(db, c.var.settings, relatedProducts(p, catalog, (x) => (x.variants.length ? x.variants.map((vv) => vv.key) : [x.slug]).some((k) => (relStock[k] ?? 1) > 0 || !!rel.backorder[k])));
-  const seo = productSeo(p, STORE_DESCRIPTION);
+  const seo = productSeo(p, c.var.storeDescription);
   const url = `${SHOP_URL}/shop/${p.slug}`;
   const image = p.image ? `${SHOP_URL}${productImageUrl(p.image)}` : undefined;
   const inStock = (p.variants.length ? p.variants.map((v) => v.key) : [p.slug]).some((k) => (stock.bySlug[k] ?? 1) > 0);
@@ -555,16 +555,17 @@ shop.get('/shop/recover/:token', async (c) => {
   const row = await checkoutForRecovery(c.env.DB, c.req.param('token'), now());
   const notFound = () => page(c, t('Cart link'), <div class="section narrow card empty"><b>{t('This link has expired')}</b><p class="muted">{t('Your cart may have been ordered already, or the link is older than 30 days.')}</p><a href="/shop">{t('Back to the shop →')}</a></div>, { noindex: true });
   if (!row) return notFound();
-  const priced = await priceLines(c.env.DB, JSON.parse(row.lines) as CheckoutLine[]);
+  const pii = await openCheckoutPii(row);
+  const priced = await priceLines(c.env.DB, savedLines(row, pii));
   const lines = priced.lines.filter((l) => l.available).map((l) => ({
     slug: l.slug, quantity: l.quantity,
     ...(l.plan ? { plan: l.plan, planLabel: l.planLabel } : {}),
     // Pay what you want: the amount the shopper chose comes back with the cart (checked again at checkout).
     ...(l.amount !== undefined ? { amount: l.amount } : {}),
+    ...(l.addons ? { addons: l.addons } : {}),
   }));
   if (!lines.length) return notFound();
   const token = await adoptCheckout(c.env.DB, row.id);
-  const pii = await openCheckoutPii(row);
   const data = JSON.stringify({ lines, token, email: pii?.email ?? '' });
   c.header('referrer-policy', 'no-referrer');
   return page(c, t('Your cart'), <div class="section narrow card empty" data-recover={data}><b>{t('Restoring your cart…')}</b><a href="/shop/checkout">{t('Continue to checkout →')}</a></div>, { noindex: true });

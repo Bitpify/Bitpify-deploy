@@ -7,6 +7,7 @@ import { policyLinks } from './core/content';
 import type { AppEnv, Env, OrderView } from './types';
 import { loadCustomer, loadFlash, sameOrigin } from './lib/auth';
 import { sendCampaignBatch } from './lib/newsletter';
+import { runBalances } from './lib/balances';
 import { refreshChanges } from './lib/orderEdits';
 import { retryAutoInvoices, releaseInvoicesPastGrace } from './lib/autoInvoice';
 import { fillBackorders } from './lib/backorders';
@@ -26,9 +27,10 @@ import account from './routes/account';
 import admin from './routes/admin';
 import api, { btcpayWebhook } from './routes/api';
 import shop from './routes/shop';
-import { seedCatalog } from './core/catalog';
-import { IMAGE_ORIGINS, SHOP_URL } from './core/store';
+import { publishDueProducts, seedCatalog } from './core/catalog';
+import { IMAGE_ORIGINS, SHOP_URL, STORE_DESCRIPTION } from './core/store';
 import { loadLiveTheme } from './theme/store';
+import { localizeTheme } from './theme/texts';
 import { previewOf, setPreviewApp } from './theme/preview';
 
 import { CSP } from './lib/csp';
@@ -185,8 +187,13 @@ app.use('*', async (c, next) => {
   // when the admin's theme editor renders them as a preview (routes/admin/theme.tsx).
   const preview = previewOf(c.req.raw);
   c.set('themeEditor', !!preview);
+  c.set('storeDescription', STORE_DESCRIPTION);
   if (preview) c.set('theme', preview.theme);
-  else if (!(/^\/(admin|api|health)(\/|$)/.test(c.req.path) || isUcpCall(c.req.method, c.req.path) || isFeedCall(c.req.method, c.req.path))) c.set('theme', await loadLiveTheme(c.env.DB, c.var.settings));
+  else if (!(/^\/(admin|api|health)(\/|$)/.test(c.req.path) || isUcpCall(c.req.method, c.req.path) || isFeedCall(c.req.method, c.req.path))) {
+    const own = await localizeTheme(c.env.DB, await loadLiveTheme(c.env.DB, c.var.settings), STORE_DESCRIPTION);
+    c.set('theme', own.theme);
+    c.set('storeDescription', own.description);
+  }
   c.set('policies', preview || !(/^\/(admin|api|health)(\/|$)/.test(c.req.path) || isUcpCall(c.req.method, c.req.path) || isFeedCall(c.req.method, c.req.path)) ? await policyLinks(c.env.DB) : []);
   await next();
 });
@@ -311,6 +318,10 @@ async function scheduled(ev: ScheduledController, env: Env) {
   // A store password saved in plain text before 1.6.0 is replaced by its hash (once; one read a minute afterwards).
   await upgradeStorefrontPassword(env.DB, env.PASSWORD_PEPPER).catch(() => console.error('store password upgrade failed'));
 
+  // Products scheduled to go on sale (core/schedule.ts).
+  const live = await publishDueProducts(env.DB, t).catch((e) => { console.error('scheduled products', e instanceof Error ? e.name : 'Error'); return []; });
+  if (live.length) console.log('products went live', live.length);
+
   // A suspended store sends no marketing, no review requests and starts no subscription orders; payments, webhooks and mail for orders already placed go on.
   const suspended = storeSuspended(env);
   if (!suspended) await sendCampaignBatch(env, s).catch((e) => console.error('campaign', e));
@@ -334,6 +345,9 @@ async function scheduled(ev: ScheduledController, env: Env) {
 
   // Invoices for the difference of a changed paid order (lib/orderEdits.ts), the same way.
   await refreshChanges(env, s).catch((e) => console.error('order changes', e instanceof Error ? e.name : 'Error'));
+
+  // The rest of pre-orders paid with a deposit (lib/balances.ts): missed webhooks and reminders.
+  await runBalances(env, s, t).catch((e) => console.error('balances', e instanceof Error ? e.name : 'Error'));
 
   // Checkout invoices that BTCPay refused, then stock whose expiry grace has elapsed.
   await retryAutoInvoices(env, s).catch((e) => console.error('invoice retry', e instanceof Error ? e.name : 'Error'));
