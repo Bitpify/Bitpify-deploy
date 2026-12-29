@@ -2,6 +2,7 @@
 // Copyright (C) 2026 MrCryptHODL, trading as Bitpify.com, and the Bitpify contributors.
 
 /** @jsxImportSource hono/jsx */
+import rulesAdmin from './rules';
 import { rememberShopAddress } from '../../lib/setupAfterDeploy';
 import { Hono } from 'hono';
 import subscriptionsAdmin from './subscriptions';
@@ -42,9 +43,12 @@ import { like, logActivity, logAccess, OrderTable, render } from './common';
 import { analyticsReport, RANGES, type RangeId } from '../../lib/analytics';
 import orders from './orders';
 import checkoutsAdmin from './checkouts';
+import deliveries from './deliveries';
 import reviewsAdmin from './reviews';
 import issuesAdmin, { countOpenIssues } from './issues';
 import stock from './stock';
+import purchases from './purchases';
+import transfers from './transfers';
 import products from './products';
 import productAddons from './productAddons';
 import theme from './theme';
@@ -761,6 +765,7 @@ admin.use('/orders/*', async (c, next) => {
   return asStaffFor(c.env.DB, order?.company_id, () => inOrderMarket(c.env.DB, order ?? {}, () => next()));
 });
 admin.route('/orders/abandoned', checkoutsAdmin);
+admin.route('/orders/deliveries', deliveries);
 admin.route('/orders/issues', issuesAdmin);
 admin.route('/orders', labelsAdmin);
 admin.route('/orders', exchangesAdmin);
@@ -807,10 +812,13 @@ admin.route('/settings/shipping/carrier-list', carrierListAdmin);
 admin.route('/settings/shipping', shipping);
 admin.route('/settings/taxes', taxes);
 admin.route('/settings/markets', marketsAdmin);
+admin.route('/settings/rules', rulesAdmin);
 admin.route('/analytics/reports', reportsAdmin);
 admin.route('/settings/locations', locations);
 admin.route('/analytics', analytics);
 admin.route('/stock', stock);
+admin.route('/purchases', purchases);
+admin.route('/transfers', transfers);
 admin.route('/customers', customers);
 admin.route('/companies', companies);
 admin.route('/newsletter', newsletter);

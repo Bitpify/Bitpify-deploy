@@ -58,6 +58,10 @@ export interface Env {
   UPS_CLIENT_SECRET?: string;
   DHL_EXPRESS_USER?: string;
   DHL_EXPRESS_PASSWORD?: string;
+  DHL_PAKET_KEY?: string;
+  DHL_PAKET_SECRET?: string;
+  DHL_PAKET_USER?: string;
+  DHL_PAKET_PASSWORD?: string;
   FEDEX_CLIENT_ID?: string;
   FEDEX_CLIENT_SECRET?: string;
   NTFY_TOPIC_URL?: string;
@@ -177,6 +181,8 @@ export interface SiteOrder {
   shipping_kind: 'ship' | 'pickup' | 'locker';
   /** The shipping rate it was placed with; NULL on older orders. A pickup order reads its pickup details from it once paid. */
   shipping_rate_id: number | null;
+  /** The shop's own delivery (core/localDelivery.ts): the time picked, '' when none was asked, null when it is not one. */
+  local_delivery?: string | null;
   created_at: string;
   updated_at: string;
   /** 'pos': sold at the counter (lib/pos.ts). NULL: the online store or staff (source tells which). */
@@ -461,6 +467,8 @@ export interface Settings {
   pos_enabled: number;
   /** ISO code of the country the counter is in, for VAT; empty = store.config.ts shipping.defaultCountry. */
   pos_country: string;
+  /** Days after a sale that its items can be exchanged at the counter (lib/posExchange.ts). 0: not there. */
+  pos_exchange_days: number;
   /** 1: the admin API answers (routes/adminApi.ts). Off by default. */
   api_enabled: number;
   /** Up to three suggested tip percentages, "5,10,15". */

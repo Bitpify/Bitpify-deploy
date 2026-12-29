@@ -59,7 +59,7 @@ type D1PreparedStatement = import('@cloudflare/workers-types').D1PreparedStateme
 export const CSV_COLUMNS = [
   'handle', 'title', 'status', 'description', 'type', 'tags', 'specs', 'price', 'sku', 'quantity', 'weight_g', 'edition_size', 'position', 'images',
   'option1_name', 'option1_value', 'option2_name', 'option2_value', 'option3_name', 'option3_value',
-  'backorder_date', 'seo_title', 'seo_description', 'preorder_note', 'vendor', 'compare_at_price', 'cost_per_item', 'barcode', 'kind', 'publish_at', 'deposit_percent', 'min_quantity', 'case_size', 'max_quantity', 'company_only',
+  'backorder_date', 'seo_title', 'seo_description', 'preorder_note', 'vendor', 'compare_at_price', 'cost_per_item', 'barcode', 'kind', 'publish_at', 'deposit_percent', 'min_quantity', 'case_size', 'max_quantity', 'company_only', 'variant_cost',
 ] as const;
 export const MAX_CSV_BYTES = 1_000_000;
 export const MAX_CSV_ROWS = 2000;
@@ -110,12 +110,12 @@ const money = (cents: number) => (cents / 100).toFixed(2);
 export const fieldColumn = (f: Pick<FieldDef, 'key'>) => `field:${f.key}`;
 
 // ── Export ──────────────────────────────────────────────────────────────
-/** `cost: false` leaves the cost column empty, for staff who may not see what products cost. */
+/** `cost: false` leaves the cost columns out, for staff who may not see what products cost: empty cells would clear the costs when the file is imported. */
 export function exportCsv(products: readonly Product[], stock: Record<string, number>, opts: { cost?: boolean; fields?: readonly FieldDef[]; values?: ReadonlyMap<string, Record<string, string>>; backorder?: Record<string, string>; time?: (ms: number) => string } = {}): string {
   const time = opts.time ?? ((ms: number) => toTzInput(ms));
   const withCost = opts.cost !== false;
   const fields = opts.fields ?? [];
-  const columns: string[] = [...CSV_COLUMNS, ...fields.map(fieldColumn)];
+  const columns: string[] = [...CSV_COLUMNS.filter((c) => withCost || (c !== 'cost_per_item' && c !== 'variant_cost')), ...fields.map(fieldColumn)];
   const lines = [csvLine(columns)];
   for (const p of products) {
     const head = (extra: Record<string, string | number>): (string | number)[] => {
@@ -128,7 +128,7 @@ export function exportCsv(products: readonly Product[], stock: Record<string, nu
       title: p.name, status: p.status, description: p.description, type: p.productType, tags: p.tags.join(', '),
       specs: p.specs.map((s) => `${s.label}: ${s.value}`).join('\n'), weight_g: p.weightG ?? '', edition_size: p.mintage ?? '',
       position: p.sortKey, images: p.images.join('|'), seo_title: p.seoTitle, seo_description: p.seoDescription, preorder_note: p.preorderNote, vendor: p.vendor, kind: p.kind, publish_at: p.publishAt ? time(p.publishAt) : '', deposit_percent: p.depositPct || '', min_quantity: p.minQty > 1 ? p.minQty : '', case_size: p.qtyStep > 1 ? p.qtyStep : '', max_quantity: p.maxQty ?? '', company_only: p.companyOnly ? 'yes' : '',
-      cost_per_item: !withCost || p.costCents == null ? '' : money(p.costCents),
+      cost_per_item: p.costCents == null ? '' : money(p.costCents),
     };
     if (!p.variants.length) {
       lines.push(csvLine(head({ ...product, price: money(p.priceCents), compare_at_price: p.compareAtCents == null ? '' : money(p.compareAtCents), barcode: p.barcode, quantity: p.bundle ? '' : stock[p.slug] ?? 0, backorder_date: p.bundle ? '' : opts.backorder?.[p.slug] ?? '' })));
@@ -137,14 +137,14 @@ export function exportCsv(products: readonly Product[], stock: Record<string, nu
     p.variants.forEach((v, i) => {
       const opt: Record<string, string> = {};
       p.options.forEach((o, k) => { opt[`option${k + 1}_name`] = o.name; opt[`option${k + 1}_value`] = v.options[k] ?? ''; });
-      lines.push(csvLine(head({ ...(i === 0 ? product : {}), price: money(v.priceCents), compare_at_price: v.compareAtCents == null ? '' : money(v.compareAtCents), barcode: v.barcode, sku: v.sku, quantity: stock[v.key] ?? 0, backorder_date: opts.backorder?.[v.key] ?? '', ...opt })));
+      lines.push(csvLine(head({ ...(i === 0 ? product : {}), price: money(v.priceCents), compare_at_price: v.compareAtCents == null ? '' : money(v.compareAtCents), barcode: v.barcode, sku: v.sku, variant_cost: v.costCents == null ? '' : money(v.costCents), quantity: stock[v.key] ?? 0, backorder_date: opts.backorder?.[v.key] ?? '', ...opt })));
     });
   }
   return lines.join('\r\n') + '\r\n';
 }
 
 // ── Plan ────────────────────────────────────────────────────────────────
-export interface PlannedVariant { id: string | null; options: string[]; priceCents: number; sku: string; qty: number | null; compareAtCents?: number | null; barcode?: string; backorder?: string | null }
+export interface PlannedVariant { id: string | null; options: string[]; priceCents: number; sku: string; qty: number | null; compareAtCents?: number | null; barcode?: string; backorder?: string | null; /** Its own cost; null for the product's. Undefined = as it is. */ costCents?: number | null }
 export interface PlannedProduct {
   slug: string;
   isNew: boolean;
@@ -381,6 +381,12 @@ export function planImport(text: string, existing: ReadonlyMap<string, Product>,
       return s;
     };
     const barcodeOf = (r: { cells: string[] }): string | undefined => (has('barcode') ? cleanBarcode(cellOf(r, 'barcode') ?? '') : undefined);
+    const costOf = (r: { cells: string[]; line: number }): number | null | undefined => {
+      if (!has('variant_cost')) return undefined;
+      const s = cellOf(r, 'variant_cost') ?? '', c = s === '' ? null : parsePrice(s);
+      if (s !== '' && c === null) err(r.line, `“${s.slice(0, 20)}” is not a cost like 12.50.`);
+      return c;
+    };
     const lineHasError = (line: number) => plan.errors.some((e) => e.line === line);
     const qtyOf = (r: { cells: string[]; line: number }): number | null => {
       const s = cellOf(r, 'quantity') ?? '';
@@ -407,7 +413,7 @@ export function planImport(text: string, existing: ReadonlyMap<string, Product>,
         seen.add(k);
         const price = priceOf(r, base);
         values.forEach((v, i) => { if (!optionValues[i].includes(v)) optionValues[i].push(v); });
-        variants.push({ id: null, options: values, priceCents: price ?? 0, sku: (cellOf(r, 'sku') ?? '').slice(0, 60), qty: qtyOf(r), compareAtCents: compareOf(r, price), barcode: barcodeOf(r), backorder: backorderOf(r) });
+        variants.push({ id: null, options: values, priceCents: price ?? 0, sku: (cellOf(r, 'sku') ?? '').slice(0, 60), qty: qtyOf(r), compareAtCents: compareOf(r, price), barcode: barcodeOf(r), backorder: backorderOf(r), costCents: costOf(r) });
       }
       if (variants.length > MAX_VARIANTS) err(first.line, `At most ${MAX_VARIANTS} variants per product (this has ${variants.length}).`);
       if (names.length > MAX_OPTIONS) err(first.line, `At most ${MAX_OPTIONS} options.`);
@@ -538,14 +544,14 @@ export async function applyPlan(db: D1Database, plan: Plan, existing: ReadonlyMa
       p.variants.forEach((v, position) => {
         if (v.id && old?.variants.some((x) => x.id === v.id)) {
           keep.add(v.id);
-          stmts.push(db.prepare('UPDATE product_variants SET position = ?1, price_cents = ?2, sku = ?3, compare_at_cents = CASE WHEN ?6 THEN ?7 ELSE compare_at_cents END, barcode = CASE WHEN ?8 THEN ?9 ELSE barcode END WHERE product_slug = ?4 AND id = ?5')
-            .bind(position, v.priceCents, v.sku, p.slug, v.id, v.compareAtCents !== undefined ? 1 : 0, v.compareAtCents ?? null, v.barcode !== undefined ? 1 : 0, v.barcode ?? ''));
+          stmts.push(db.prepare('UPDATE product_variants SET position = ?1, price_cents = ?2, sku = ?3, compare_at_cents = CASE WHEN ?6 THEN ?7 ELSE compare_at_cents END, barcode = CASE WHEN ?8 THEN ?9 ELSE barcode END, cost_cents = CASE WHEN ?10 THEN ?11 ELSE cost_cents END WHERE product_slug = ?4 AND id = ?5')
+            .bind(position, v.priceCents, v.sku, p.slug, v.id, v.compareAtCents !== undefined ? 1 : 0, v.compareAtCents ?? null, v.barcode !== undefined ? 1 : 0, v.barcode ?? '', v.costCents !== undefined ? 1 : 0, v.costCents ?? null));
           setStock(`${p.slug}:${v.id}`, v.qty, true);
           setBackorder(`${p.slug}:${v.id}`, v.backorder);
         } else {
           const id = newVariantId();
-          stmts.push(db.prepare('INSERT INTO product_variants (product_slug, id, position, option1, option2, option3, price_cents, sku, compare_at_cents, barcode) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)')
-            .bind(p.slug, id, position, v.options[0], v.options[1] ?? null, v.options[2] ?? null, v.priceCents, v.sku, v.compareAtCents ?? null, v.barcode ?? ''));
+          stmts.push(db.prepare('INSERT INTO product_variants (product_slug, id, position, option1, option2, option3, price_cents, sku, compare_at_cents, barcode, cost_cents) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)')
+            .bind(p.slug, id, position, v.options[0], v.options[1] ?? null, v.options[2] ?? null, v.priceCents, v.sku, v.compareAtCents ?? null, v.barcode ?? '', v.costCents ?? null));
           setStock(`${p.slug}:${id}`, v.qty, false);
           setBackorder(`${p.slug}:${id}`, v.backorder);
         }

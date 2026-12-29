@@ -74,7 +74,7 @@ const BtcPriceRange = ({ p }: { p: Product }) => {
 
 const specsToText = (p: Pick<Product, 'specs'>) => p.specs.map((s) => `${s.label}: ${s.value}`).join('\n');
 
-type Form = { companyOnly?: boolean; minQty?: string; qtyStep?: string; maxQty?: string; deposit?: string; publishAt?: string; publishWas?: string; pwyw?: boolean; pwywSuggested?: string; pwywMax?: string; kind?: string; downloadDays?: string; downloadLimit?: string; licenseKeys?: boolean; termsSent?: boolean; name: string; slug: string; price: string; unit?: string; status: string; sort: string; mintage: string; weight: string; description: string; specs: string; tags: string; ptype: string; seoTitle?: string; seoDescription?: string; preorder?: string; vendor?: string; compareAt?: string; cost?: string; barcode?: string; collections?: string[]; collectionsSent?: boolean; custom?: Record<string, unknown> };
+type Form = { companyOnly?: boolean; minQty?: string; qtyStep?: string; maxQty?: string; deposit?: string; publishAt?: string; publishWas?: string; costWas?: string; pwyw?: boolean; pwywSuggested?: string; pwywMax?: string; kind?: string; downloadDays?: string; downloadLimit?: string; licenseKeys?: boolean; termsSent?: boolean; name: string; slug: string; price: string; unit?: string; status: string; sort: string; mintage: string; weight: string; description: string; specs: string; tags: string; ptype: string; seoTitle?: string; seoDescription?: string; preorder?: string; vendor?: string; compareAt?: string; cost?: string; barcode?: string; collections?: string[]; collectionsSent?: boolean; custom?: Record<string, unknown> };
 
 export { parseTags };
 
@@ -161,7 +161,7 @@ const readForm = async (c: Context<AppEnv>): Promise<Form & { photos: File[]; cu
   const f = await c.req.parseBody({ all: true });
   const one = (v: unknown) => (Array.isArray(v) ? v[v.length - 1] : v);
   return {
-    name: str(one(f.name), 200), slug: str(one(f.slug), 100), price: str(one(f.price), 20), unit: str(one(f.price_unit), 10), status: str(one(f.status), 20), publishAt: str(one(f.publish_at), 30), publishWas: str(one(f.publish_was), 30),
+    name: str(one(f.name), 200), slug: str(one(f.slug), 100), price: str(one(f.price), 20), unit: str(one(f.price_unit), 10), status: str(one(f.status), 20), publishAt: str(one(f.publish_at), 30), publishWas: str(one(f.publish_was), 30), costWas: f.cost_was === undefined ? undefined : str(one(f.cost_was), 20),
     sort: str(one(f.sort), 10), mintage: str(one(f.mintage), 12), weight: str(one(f.weight), 12), description: String(one(f.description) ?? '').slice(0, 6000), specs: String(one(f.specs) ?? '').slice(0, 4000),
     tags: String(one(f.tags) ?? '').slice(0, 1500), ptype: str(one(f.ptype), 80), vendor: str(one(f.vendor), 80), compareAt: str(one(f.compare_at), 20), cost: str(one(f.cost), 20), barcode: str(one(f.barcode), 60),
     pwyw: one(f.pwyw) === '1', pwywSuggested: str(one(f.pwyw_suggested), 20), pwywMax: str(one(f.pwyw_max), 20),
@@ -302,7 +302,7 @@ const PricingCard = ({ p, hasVariants, showCost }: { p: Partial<Form>; hasVarian
         </div>
       )}
       {showCost ? <div class="row">
-        <div class="field"><label for="p-cost">Cost per item</label><input id="p-cost" form={FORM} type="text" inputmode="decimal" name="cost" value={p.cost ?? ''} placeholder="25.00" data-margin-cost /><span class="hint">What one costs you. Customers never see it.</span></div>
+        <div class="field"><label for="p-cost">Cost per item</label><input form={FORM} type="hidden" name="cost_was" value={p.costWas ?? p.cost ?? ''} /><input id="p-cost" form={FORM} type="text" inputmode="decimal" name="cost" value={p.cost ?? ''} placeholder="25.00" data-margin-cost /><span class="hint">What one costs you. Customers never see it.</span></div>
         <div class="field"><span class="label" id="p-margin-l">Margin</span><div class="margin-out" aria-labelledby="p-margin-l" aria-live="polite" data-margin-out>{m ? `${centsToInput(m.profitCents)} profit · ${m.marginPercent}%` : '—'}</div><span class="hint">Price minus cost, and that as a share of the price.</span></div>
       </div> : null}
     </div>
@@ -610,8 +610,8 @@ async function planFrom(c: Context<AppEnv>, csv: string) {
   const plan = planImport(csv, existing, (ref) => media.has(ref), await loadFieldDefs(c.env.DB, 'product'), fromTzInput);
   // Cost per item is for those with the Cost permission: for everyone else the column is ignored, never applied.
   if (!can(c.var.admin!, 'cost')) {
-    if (plan.products.some((p) => p.costCents !== undefined)) plan.warnings.push('The cost_per_item column was ignored: you do not have the Cost per item permission.');
-    for (const p of plan.products) delete p.costCents;
+    if (plan.products.some((p) => p.costCents !== undefined || p.variants?.some((v) => v.costCents !== undefined))) plan.warnings.push('The cost columns were ignored: you do not have the Cost per item permission.');
+    for (const p of plan.products) { delete p.costCents; for (const v of p.variants ?? []) delete v.costCents; }
   }
   return { existing, plan };
 }
@@ -767,7 +767,7 @@ r.get('/:slug', async (c) => {
           <InventoryCard p={form} hasVariants={p.variants.length > 0} gift={giftCardsOn(c.var.settings)} />
           {p.kind === 'digital' && !p.giftCard ? <DigitalCard p={p} form={form} files={files} pool={pool} freeKeys={freeKeys} media={media} stock={stock ?? 0} /> : null}
           <OptionsCard p={p} />
-          {p.variants.length ? <VariantsCard p={p} stock={allStock} q={(c.req.query('vq') ?? '').slice(0, 100)} page={Number(c.req.query('vpage')) || 1} stockHere={!locations.length} /> : null}
+          {p.variants.length ? <VariantsCard p={p} stock={allStock} q={(c.req.query('vq') ?? '').slice(0, 100)} page={Number(c.req.query('vpage')) || 1} stockHere={!locations.length} showCost={can(c.var.admin!, 'cost')} /> : null}
           {bundleCard ? <BundleCard p={p} all={all} available={stock ?? 0} /> : null}
           {p.giftCard ? null : <AddonsCard p={p} />}
           <PurchaseOptionsCard p={p} plans={planRows.results} />
@@ -863,8 +863,8 @@ r.post('/:slug', async (c) => {
   }
   // The field has no seconds; a date set through the API keeps its own when it isn't changed.
   if (untouched && p.publishAt && res.v.publishAt && toTzInput(p.publishAt) === f.publishAt) res.v.publishAt = p.publishAt;
-  // Without the Cost permission the saved cost stays as it is.
-  const v = can(c.var.admin!, 'cost') ? res.v : { ...res.v, costCents: p.costCents };
+  // Without the Cost permission the saved cost stays as it is. So does one nobody touched: goods received meanwhile may have averaged it.
+  const v = can(c.var.admin!, 'cost') && (f.costWas === undefined || f.costWas !== f.cost) ? res.v : { ...res.v, costCents: p.costCents };
   if (factor !== null) {
     await c.env.DB.prepare('UPDATE product_variants SET price_cents = CAST(ROUND(price_cents * ?1) AS INTEGER), compare_at_cents = CAST(ROUND(compare_at_cents * ?1) AS INTEGER) WHERE product_slug = ?2').bind(factor, p.slug).run();
     const addons = parseAddons(p.addonsRaw), at = (n: number) => Math.round(n * factor);
@@ -1006,7 +1006,7 @@ const pageHref = (slug: string, q: string, page: number) => `/admin/products/${s
  * The variants table, a page at a time, with a filter. Saving writes only the rows on the page. "Change many" applies
  * one change to every variant the filter matches. `stockHere` is off when stock is kept by location: the Inventory page has it.
  */
-const VariantsCard = ({ p, stock, q, page, stockHere }: { p: Product; stock: Record<string, number>; q: string; page: number; stockHere: boolean }) => {
+const VariantsCard = ({ p, stock, q, page, stockHere, showCost }: { p: Product; stock: Record<string, number>; q: string; page: number; stockHere: boolean; showCost: boolean }) => {
   const matching = filterVariants(p.variants, q);
   const pages = Math.max(1, Math.ceil(matching.length / VARIANTS_PER_PAGE));
   const at = Math.min(Math.max(1, page), pages);
@@ -1027,13 +1027,14 @@ const VariantsCard = ({ p, stock, q, page, stockHere }: { p: Product; stock: Rec
       <form method="post" action={`/admin/products/${p.slug}/variants`}>
         <input type="hidden" name="vq" value={q} /><input type="hidden" name="vpage" value={String(at)} />
         <table class="tbl">
-          <thead><tr><th>Variant</th><th style="width:100px">Price</th><th style="width:100px">Compare-at</th><th style="width:120px">SKU</th><th style="width:130px">Barcode</th><th style="width:150px">Photo</th><th class="num">Stock</th></tr></thead>
+          <thead><tr><th>Variant</th><th style="width:100px">Price</th><th style="width:100px">Compare-at</th>{showCost ? <th style="width:100px">Cost</th> : null}<th style="width:120px">SKU</th><th style="width:130px">Barcode</th><th style="width:150px">Photo</th><th class="num">Stock</th></tr></thead>
           <tbody>
             {rows.map((v) => (
               <tr>
                 <td class="nowrap strong">{v.title}</td>
                 <td><input type="text" inputmode="decimal" name={`price_${v.id}`} value={btc ? satsToInput(v.priceSats) : centsToInput(v.priceCents)} aria-label={`${v.title} price${btc ? ' in BTC' : ''}`} required /></td>
                 <td><input type="text" inputmode="decimal" name={`compare_${v.id}`} value={btc ? satsToInput(v.compareAtSats) : v.compareAtCents === null ? '' : centsToInput(v.compareAtCents)} aria-label={`${v.title} compare-at price`} placeholder="—" /></td>
+                {showCost ? <td><input type="hidden" name={`was_cost_${v.id}`} value={centsToInput(v.costCents)} /><input type="text" inputmode="decimal" name={`cost_${v.id}`} value={centsToInput(v.costCents)} placeholder={p.costCents == null ? '—' : centsToInput(p.costCents)} aria-label={`${v.title} cost`} /></td> : null}
                 <td><input type="text" name={`sku_${v.id}`} value={v.sku} maxlength={60} aria-label={`${v.title} SKU`} /></td>
                 <td><input type="text" name={`barcode_${v.id}`} value={v.barcode} maxlength={40} aria-label={`${v.title} barcode`} /></td>
                 <td>
@@ -1071,6 +1072,7 @@ const VariantsCard = ({ p, stock, q, page, stockHere }: { p: Product; stock: Rec
                   <option value="price">Price</option>
                   <option value="percent">Price by percent</option>
                   <option value="compare">Compare-at price</option>
+                  {showCost ? <option value="cost">Cost per item</option> : null}
                   <option value="sku">SKU</option>
                   {stockHere ? <option value="stock">Stock</option> : null}
                 </select>
@@ -1151,7 +1153,7 @@ const countOf = (x: unknown) => { const s = str(x, 7); const n = Number(s); retu
 
 /** The columns of a variant as stored: sats for a product priced in BTC. */
 const editOf = (p: Product, v: Product['variants'][number]): VariantEdit => ({
-  id: v.id, priceCents: (p.priceUnit === 'btc' ? v.priceSats : v.priceCents) ?? 0, compareAtCents: p.priceUnit === 'btc' ? v.compareAtSats : v.compareAtCents, sku: v.sku, barcode: v.barcode, image: v.image,
+  id: v.id, priceCents: (p.priceUnit === 'btc' ? v.priceSats : v.priceCents) ?? 0, compareAtCents: p.priceUnit === 'btc' ? v.compareAtSats : v.compareAtCents, sku: v.sku, barcode: v.barcode, image: v.image, costCents: v.costCents,
 });
 const changed = (a: VariantEdit, b: VariantEdit) => (Object.keys(a) as (keyof VariantEdit)[]).some((k) => a[k] !== b[k]);
 
@@ -1177,8 +1179,13 @@ r.post('/:slug/variants', async (c) => {
     const compareRaw = str(f[`compare_${v.id}`], 20);
     const compareAt = compareRaw === '' ? null : parse(compareRaw);
     if (compareRaw !== '' && (compareAt === null || compareAt > max || compareAt <= price)) return fail(`The compare-at price for ${v.title} must be higher than its price, or empty.`);
+    // Staff without the cost permission don't get the field: the cost stays.
+    // Nor does a cost nobody touched: goods received meanwhile may have averaged it.
+    const costRaw = can(c.var.admin!, 'cost') && f[`cost_${v.id}`] !== undefined && f[`cost_${v.id}`] !== f[`was_cost_${v.id}`] ? str(f[`cost_${v.id}`], 20) : null;
+    const cost = costRaw === null ? v.costCents : costRaw === '' ? null : parseMoney(costRaw);
+    if (costRaw && (cost === null || cost > 100_000_000)) return fail(`Enter a cost like 12.50 for ${v.title}, or leave it empty.`);
     const img = str(f[`image_${v.id}`], 300);
-    const edit: VariantEdit = { id: v.id, priceCents: price, compareAtCents: compareAt, sku: str(f[`sku_${v.id}`], 60), barcode: cleanBarcode(str(f[`barcode_${v.id}`], 60)), image: img && p.images.includes(img) ? img : null };
+    const edit: VariantEdit = { id: v.id, priceCents: price, compareAtCents: compareAt, sku: str(f[`sku_${v.id}`], 60), barcode: cleanBarcode(str(f[`barcode_${v.id}`], 60)), image: img && p.images.includes(img) ? img : null, costCents: cost };
     if (changed(editOf(p, v), edit)) edits.push(edit);
     if (stockHere && f[`qty_${v.id}`] !== undefined) {
       const qty = countOf(f[`qty_${v.id}`]), was = countOf(f[`was_${v.id}`]);
@@ -1216,13 +1223,15 @@ r.post('/:slug/variants/bulk', async (c) => {
     const stock = await readAllStock(c.env.DB);
     for (const v of list) if (stock[v.key] !== qty) counts.push({ slug: v.key, qty, was: stock[v.key] ?? 0 });
   } else {
-    const number = what === 'price' || what === 'compare' ? parse(value) : null;
+    if (what === 'cost' && !can(c.var.admin!, 'cost')) return fail('You can’t change what items cost.');
+    const number = what === 'price' || what === 'compare' ? parse(value) : what === 'cost' ? parseMoney(value) : null;
+    if (what === 'cost' && value !== '' && (number === null || number > 100_000_000)) return fail('Enter a cost like 12.50, or leave it empty.');
     if (what === 'price' && (number === null || number > max || (btc && number < 1))) return fail(`Enter a price like ${btc ? '0.0042' : '59.00'}.`);
     if (what === 'compare' && value !== '' && (number === null || number > max)) return fail(`Enter a compare-at price like ${btc ? '0.005' : '79.00'}, or leave it empty.`);
     const percent = Number(value);
     if (what === 'percent' && (!/^-?\d{1,3}(\.\d{1,2})?$/.test(value) || percent <= -100 || percent > 500)) return fail('Enter a percent from -99 to 500, such as -10.');
     if (what === 'sku' && !value) return fail('Enter a SKU or a pattern such as BAR-{1}-{n}.');
-    if (!['price', 'percent', 'compare', 'sku'].includes(what)) return fail('Pick what to change.');
+    if (!['price', 'percent', 'compare', 'cost', 'sku'].includes(what)) return fail('Pick what to change.');
     const position = new Map(p.variants.map((v, i) => [v.id, i + 1]));
     for (const v of list) {
       const now = editOf(p, v);
@@ -1230,6 +1239,7 @@ r.post('/:slug/variants/bulk', async (c) => {
       if (what === 'price') edit.priceCents = number!;
       else if (what === 'percent') edit.priceCents = Math.min(max, Math.max(btc ? 1 : 0, Math.round(now.priceCents * (1 + percent / 100))));
       else if (what === 'compare') edit.compareAtCents = value === '' ? null : number;
+      else if (what === 'cost') edit.costCents = value === '' ? null : number;
       else edit.sku = skuFrom(value, v.options, position.get(v.id)!);
       // A compare-at price only means something above the price: one that no longer is goes.
       if (edit.compareAtCents !== null && edit.compareAtCents <= edit.priceCents) {

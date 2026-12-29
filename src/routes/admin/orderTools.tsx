@@ -2,6 +2,7 @@
 // Copyright (C) 2026 MrCryptHODL, trading as Bitpify.com, and the Bitpify contributors.
 
 /** @jsxImportSource hono/jsx */
+import { timeText } from '../../core/localDelivery';
 import { awaitsBalance, balanceCents, onTerms } from '../../core/deposits';
 import { isOwner } from '../../lib/permissions';
 import { takeOff } from '../../lib/terms';
@@ -335,7 +336,7 @@ export const ReturnsCard = ({ o, rows, lines, requests = [] }: { o: OrderView; r
             <span class="badge">{x.refund_cents ? `${x.exchange_order_id ? 'Difference to refund' : 'Refund'} ${money(x.refund_cents)}` : 'No refund'}</span>
             {x.author ? <span class="subtle">by {x.author}</span> : null}
           </div>
-          {x.exchange_order_id && x.received_at == null && !x.void ? (
+          {x.exchange_order_id && x.received_at == null && !x.void && x.counter_restock == null ? (
             <form method="post" action={`/admin/orders/${o.id}/exchange/${x.id}/receive`} class="hstack mt-8">
               <label class="check"><input type="checkbox" name="restock" value="1" checked /> Put them back in stock</label>
               <button class="btn" type="submit">Items received</button>
@@ -415,7 +416,7 @@ r.post('/:id/return', async (c) => {
 });
 
 // ── Packing slips and invoices (printable) ──────────────────────────────
-const PRINT_CSS = `
+export const PRINT_CSS = `
 *{box-sizing:border-box}body{font:13px/1.5 -apple-system,"Segoe UI",Inter,Helvetica,Arial,sans-serif;color:#111;margin:0;background:#f4f4f5}
 .doc{background:#fff;max-width:780px;margin:24px auto;padding:40px 44px;box-shadow:0 2px 12px rgba(0,0,0,.08);page-break-after:always}
 .doc:last-child{page-break-after:auto}
@@ -460,7 +461,7 @@ const PrintDoc = ({ o, lines, tender, doc, store, url, contact, seller, stockAt,
         <div><h2>{o.shipping_kind === 'pickup' ? (doc === 'slip' ? 'Pickup for' : 'Bill to') : o.channel === 'pos' ? 'Sold to' : doc === 'slip' ? 'Ship to' : 'Bill and ship to'}</h2>{o.channel === 'pos' ? <p>Counter sale</p> : o.pii_erased_at ? <p>Shipping details erased</p> : <AddressBlock a={a} />}
           {o.shipping_kind === 'locker' && o.buyer_locker && !o.pii_erased_at ? <p class="m-0">Locker or parcel shop: <span class="mono">{o.buyer_locker}</span></p> : null}
           {doc === 'slip' && o.shipping_kind === 'pickup' && o.pickup_code ? <p class="m-0">Pickup code: <b class="mono">{o.pickup_code}</b></p> : null}</div>
-        {doc === 'invoice' && seller ? <div class="seller"><h2>Seller</h2>{raw(seller)}</div> : <div><h2>Shipping</h2><p class="m-0">{o.shipping_rate ?? '—'}{o.tracking_number ? <><br /><span class="mono">{o.tracking_number}</span></> : null}</p></div>}
+        {doc === 'invoice' && seller ? <div class="seller"><h2>Seller</h2>{raw(seller)}</div> : <div><h2>Shipping</h2><p class="m-0">{o.shipping_rate ?? '—'}{timeText(o, 'en-GB') ? <><br /><b>{timeText(o, 'en-GB')}</b></> : null}{o.tracking_number ? <><br /><span class="mono">{o.tracking_number}</span></> : null}</p></div>}
       </div>
       <table>
         <thead><tr>{doc === 'slip' ? <th style="width:28px"></th> : null}<th>Item</th><th>SKU</th><th class="num">Qty</th>{doc === 'invoice' ? <><th class="num">Price</th><th class="num">Total</th></> : null}</tr></thead>

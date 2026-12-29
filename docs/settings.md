@@ -24,12 +24,14 @@ The rule: the owner edits business settings in the admin; platform and security 
 | Abandoned checkouts (save carts that get an email but no order) | Settings → Checkout text | In the admin |
 | Shipping zones and rates | Settings → Shipping | In the admin |
 | Carriers you ship with: tick and order them from a built-in international list, or add your own with its https tracking address (`{n}` = the number). Until saved, the `carriers` list in `store.config.ts` is offered | Settings → Shipping → Choose carriers | In the admin |
-| Carriers for labels and live prices: sender details, usual parcel, default product weight, test mode for FedEx, UPS and DHL Express (all off by default, see [carriers.md](carriers.md)) | Settings → Shipping → Carriers | In the admin |
+| Carriers for labels and live prices: sender details, usual parcel, default product weight, test mode for FedEx, UPS, DHL Express and DHL Parcel Germany (all off by default, see [carriers.md](carriers.md)) | Settings → Shipping → Carriers | In the admin |
 | HS code and country of origin for customs papers (shown once a worldwide carrier is set up, see [carriers.md](carriers.md)) | Products → a product → Customs | In the admin |
 | A rate's price from a carrier, with an extra percentage or amount and a price for when the carrier gives none (see [carriers.md](carriers.md)) | Settings → Shipping → a zone's rates | In the admin |
 | A rate's delivery: to an address, pickup (area shown before payment; address and instructions shown once paid) or locker / parcel shop | Settings → Shipping → a zone's rates | In the admin |
+| Local delivery on a rate: postal codes, delivery times with a limit, hours of notice, days ahead, closed days (none by default; see [local-delivery.md](local-delivery.md)) | Settings → Shipping → a zone's rates | In the admin |
 | Phone number at checkout per zone (follow the store, optional, not asked; never more than the store) | Settings → Shipping → a zone | In the admin |
 | Markets: countries, the currency buyers see, exchange rate, price change, rounding, prices per item, an address of its own and its language (none by default; see [markets.md](markets.md)) | Settings → Markets (owner) | In the admin |
+| Suppliers and purchase orders (see [purchasing.md](purchasing.md)) | Products → Purchase orders | In the admin |
 | Stock locations: name, country, active, sells online, countries it ships to, order they are used in (none by default: one count per item) | Settings → Locations; counts and moves in Inventory | In the admin |
 | VAT mode and rates | Settings → Taxes | In the admin |
 | Tax classes: reduced or zero rates per country, and the class of a product (none by default; see [Taxes](#taxes)) | Settings → Taxes (owner), and the product's page | In the admin |
@@ -39,6 +41,7 @@ The rule: the owner edits business settings in the admin; platform and security 
 | Tax report and its CSV | Settings → Taxes → Report (staff: Store settings and Orders; the CSV also needs Export) | In the admin |
 | Policies, pages, blog | Settings → Policies, Pages, Blog | In the admin |
 | Email wording, and the email look (logo in the top bar, light or dark) | Settings → Email templates | In the admin |
+| Rules: email staff or tag orders and customers when something happens (none by default; see [rules.md](rules.md)) | Settings → Rules (owner) | In the admin |
 | Webhooks | Settings → Webhooks | In the admin |
 | Retention periods (after delivery, after shipping, contact after an unpaid order closes, expired invoices, logs) and order-request expiry | Settings → Privacy & data | In the admin |
 | Email, alerts and tracking keys (Resend API key and webhook signing secret, email alert recipients, ntfy, Telegram, carriers) | Settings → Notifications & integrations | In the admin, sealed |
@@ -50,7 +53,7 @@ The rule: the owner edits business settings in the admin; platform and security 
 | Optional checkout checkbox, "Why shop with us" points | Settings → Checkout text | In the admin (part 2) |
 | Phone number at checkout (required, optional, not asked) | Settings → Checkout text | In the admin |
 | Store credit (on/off, off by default; outstanding total) | Settings → Store credit (owner) | In the admin |
-| Point of sale (on/off, off by default; the counter's country, for VAT; see [point-of-sale.md](point-of-sale.md)) | Settings → Point of sale (owner) | In the admin |
+| Point of sale (on/off, off by default; the counter's country, for VAT; for how many days items can be exchanged there, 0 by default; see [point-of-sale.md](point-of-sale.md)) | Settings → Point of sale (owner) | In the admin |
 | Gift cards (on/off, off by default; outstanding total) | Settings → Gift cards (owner) | In the admin |
 | Tips at checkout (on/off, up to three percentages, custom amount, largest tip) | Settings → Checkout text | In the admin |
 | Pay what you want (minimum, suggested price, maximum) | Products → the product → Pricing | In the admin |
