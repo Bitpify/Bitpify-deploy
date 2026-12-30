@@ -8,6 +8,7 @@ The rule: the owner edits business settings in the admin; platform and security 
 |---|---|---|
 | Store name, contact email, low-stock alert | Settings → Store details | In the admin |
 | Scheduled report email (off, weekly or monthly, to the owner accounts; needs email set up; not sent while the store is suspended) | Analytics → Reports (owner) | In the admin |
+| [Reports you build yourself](reports.md), up to 100; each can be emailed weekly or monthly (owner) | Analytics → Reports → Your reports | In the admin |
 | Search engine description | Settings → Store details | In the admin (part 1) |
 | Time zone | Settings → Store details | In the admin (part 1) |
 | Backorders: the ship date of a product or variant (none by default) | Inventory, or the product CSV | In the admin |
@@ -21,6 +22,7 @@ The rule: the owner edits business settings in the admin; platform and security 
 | Languages: default language, other languages, language switcher (one language by default, see [i18n.md](i18n.md)) | Online store → Preferences | In the admin |
 | Machine translation monthly limit (characters a month, default 500,000; 0 = no limit; see [i18n.md](i18n.md)) | Online store → Preferences → Languages → Translate missing text (owner only) | In the admin |
 | Custom fields for products and collections (which exist; their values are on each product and collection) | Settings → Custom fields (owner) | In the admin |
+| [Content types](content-types.md) and their entries | Content → Content types | In the admin |
 | Abandoned checkouts (save carts that get an email but no order) | Settings → Checkout text | In the admin |
 | Shipping zones and rates | Settings → Shipping | In the admin |
 | Carriers you ship with: tick and order them from a built-in international list, or add your own with its https tracking address (`{n}` = the number). Until saved, the `carriers` list in `store.config.ts` is offered | Settings → Shipping → Choose carriers | In the admin |
